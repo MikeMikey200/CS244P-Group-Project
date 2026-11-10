@@ -1,0 +1,17 @@
+# systemd unit; setup.sh fills in __USER__ and __DIR__ and installs it to
+# /etc/systemd/system/. Starts on boot, restarts 5 s after any crash.
+[Unit]
+Description=Safety interlock data hub (CS244P Group 13)
+Wants=network-online.target mosquitto.service
+After=network-online.target mosquitto.service
+
+[Service]
+User=__USER__
+WorkingDirectory=__DIR__
+EnvironmentFile=/etc/safety-hub.env
+ExecStart=/usr/bin/python3 "__DIR__/hub.py"
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

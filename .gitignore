@@ -3,3 +3,10 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+pi/safety_data/
+__pycache__/
+include/secrets.h
+controller/safety_data/
+controller/controller.env
+controller/ca.crt
+controller-*/
