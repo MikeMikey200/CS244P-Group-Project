@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Let one more machine run controller/safety_controller.py. Run on the Pi,
-# after setup.sh, as your normal user:
+# Let one more machine run controller/safety_controller.py: a laptop or another
+# computer that the ESP32 protects (the Pi itself is only the server).
+# Run on the Pi, after setup.sh, as your normal user:
 #
 #     pi/add_controller.sh <name> <esp32-id>[,<esp32-id>...]
 #     e.g.  pi/add_controller.sh laptop esp32-01
@@ -59,7 +60,6 @@ PROTECTED_DEVICES=$devices
 EOF
 )
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cat <<EOF
 
 Made $out  (controller.env + ca.crt) for '$name', shut down by: $devices
@@ -67,9 +67,6 @@ Made $out  (controller.env + ca.crt) for '$name', shut down by: $devices
 On '$name':
   1. Copy the folder there, e.g. from that machine:   scp -r $(id -un)@$(hostname).local:$out ~/
   2. Put controller/safety_controller.py in it.
-  3. pip install paho-mqtt        (Raspberry Pi OS: sudo apt install python3-paho-mqtt)
+  3. pip install paho-mqtt        (on a Raspberry Pi: sudo apt install python3-paho-mqtt)
   4. python3 safety_controller.py
-
-If '$name' is this Pi:
-  python3 $REPO/controller/safety_controller.py --config $out/controller.env
 EOF

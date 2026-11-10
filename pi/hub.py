@@ -5,7 +5,7 @@ CS244P Fall 2026, Group 13
 
 The hub is the system's record keeper. It never runs equipment and never
 stops for a trip, so it is still logging while ESP32s trip and controllers
-(controller/safety_controller.py, on any machine) shut down.
+(controller/safety_controller.py, on the protected machines) shut down.
 
   * Logs every ESP32's heartbeats and events, and every controller's check-ins
     and shutdowns, to safety_data/events.jsonl (always) and to InfluxDB

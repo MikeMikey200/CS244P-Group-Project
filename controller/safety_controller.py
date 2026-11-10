@@ -3,8 +3,9 @@
 Smart Equipment Safety Interlock - equipment controller
 CS244P Fall 2026, Group 13
 
-Run this on every machine the interlock protects: the Raspberry Pi 5, a laptop,
-another Pi... Each one stands in for a piece of equipment's own computer.
+Run this on every machine the interlock protects, such as a laptop or another
+computer. Each one stands in for a piece of equipment's own computer. The
+Raspberry Pi 5 is only the server (the broker and pi/hub.py); it doesn't run this.
 
   * It checks in with its ESP32(s) once a second (ctrl/<name>/heartbeat), so
     each ESP32 knows which machines depend on it.

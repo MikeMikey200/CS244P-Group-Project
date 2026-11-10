@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# One-time Raspberry Pi setup (Raspberry Pi OS Bookworm):
+# One-time Raspberry Pi setup (Raspberry Pi OS Bookworm). The Pi is only the
+# server: it relays and logs messages, and doesn't run the controller itself.
 #   * Mosquitto over TLS only, with its own private certificate authority (CA)
 #   * a password per login and per-topic permissions (no anonymous access)
 #   * pi/hub.py as the safety-hub systemd service (starts on boot, restarts on crash)
 #
 # Usage (as your normal user, from anywhere):   pi/setup.sh esp32-01 [esp32-02 ...]
-# Then, for each machine that runs controller/safety_controller.py (this Pi too,
-# if it is one):                                pi/add_controller.sh <name> <esp32-id>
+# Then, for each protected machine (a laptop or another computer, not this Pi):
+#                                               pi/add_controller.sh <name> <esp32-id>
 #
 # Safe to re-run. Every ESP32 you name gets a NEW password, so re-flash its
 # secrets.h. Controllers keep theirs. Certificates are made once; to replace
