@@ -1,3 +1,8 @@
+// =============================================================================
+//  Trip limits and the upright reference in flash (see settings.h): the
+//  ESP32's NVS storage through the Preferences library, namespace "safety",
+//  keys "limits" and "ref". Called from setup() and loop() only.
+// =============================================================================
 #include <Preferences.h>
 #include "settings.h"
 #include "shared.h"
@@ -12,13 +17,17 @@ static const char* invalidLimitField(const Limits& L) {
   }
   return nullptr;
 }
+// True if nothing changed (then the flash write is skipped)
 static bool sameLimits(const Limits& a, const Limits& b) {
   for (const auto& f : LIMIT_FIELDS) if (a.*f.member != b.*f.member) return false;
   return true;
 }
 
+// The whole Limits struct as one blob. settingsBegin() checks its size and
+// magic number, so a blob saved by a different firmware layout is ignored.
 static void saveLimits(const Limits& L) { prefs.putBytes("limits", &L, sizeof L); }
 
+// Saved limits if they're valid, otherwise the defaults from settings.h
 void settingsBegin() {
   prefs.begin("safety", false);
   Limits L;
@@ -48,6 +57,7 @@ bool applyLimits(const Limits& cand, const char* source) {
   return true;
 }
 
+// The saved upright direction must be a unit vector; anything else counts as corrupted.
 bool loadUpright(Vec3& ref) {
   Vec3 r;
   if (prefs.getBytesLength("ref") == sizeof r && prefs.getBytes("ref", &r, sizeof r) == sizeof r &&
@@ -60,6 +70,8 @@ bool loadUpright(Vec3& ref) {
 
 void saveUpright(const Vec3& ref) { prefs.putBytes("ref", &ref, sizeof ref); }
 
+// loop(): save the reference from a CAL command. Flash writes can take
+// milliseconds, so the safety task never does them itself.
 void saveUprightIfNew() {
   Vec3 r;
   if (takeNewUpright(r)) saveUpright(r);

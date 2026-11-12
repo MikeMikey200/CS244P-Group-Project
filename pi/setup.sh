@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time Raspberry Pi setup (Raspberry Pi OS Bookworm). The Pi is only the
+# One-time Raspberry Pi setup (Raspberry Pi OS Bookworm or Trixie). The Pi is only the
 # server: it relays and logs messages, and doesn't run the controller itself.
 #   * Mosquitto over TLS only, with its own private certificate authority (CA)
 #   * a password per login and per-topic permissions (no anonymous access)

@@ -1,4 +1,8 @@
 #pragma once
+// =============================================================================
+//  IoT@UCI kit helpers for the 128x64 SSD1306 SPI OLED (course starter code):
+//  one shared display object and simple text output.
+// =============================================================================
 #include <Arduino.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
@@ -8,6 +12,7 @@
 constexpr int IOT_SCREEN_WIDTH = 128;
 constexpr int IOT_SCREEN_HEIGHT = 64;
 
+// The one display object, created on first use
 inline Adafruit_SSD1306& iotDisplay() {
   static Adafruit_SSD1306 display(
       IOT_SCREEN_WIDTH,
@@ -19,6 +24,7 @@ inline Adafruit_SSD1306& iotDisplay() {
   return display;
 }
 
+// Start the display and show "IoT Kit". false if it doesn't answer (check wiring).
 inline bool iotInitDisplay() {
   auto& display = iotDisplay();
   if (!display.begin(SSD1306_SWITCHCAPVCC)) {
@@ -34,6 +40,7 @@ inline bool iotInitDisplay() {
   return true;
 }
 
+// Clear the screen and show up to four lines of text
 inline void iotDisplayLines(const String& line1,
                               const String& line2 = "",
                               const String& line3 = "",

@@ -134,27 +134,33 @@ def clean_limits(raw: dict) -> tuple[dict, list[str]]:
 
 
 def _num(x):
+    """A finite number from JSON, as a float, or None (also for bools and NaN)."""
     return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) else None
 
 
 def _int(x):
+    """A finite number from JSON, as an int, or None."""
     return int(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) else None
 
 
 def _bool(x):
+    """A bool from JSON, or None."""
     return x if isinstance(x, bool) else None
 
 
 def iso(ts: float) -> str:
+    """A time.time() value as an ISO-8601 UTC string, for events.jsonl."""
     return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds")
 
 
 # --------------------------------------------------------------------------- InfluxDB
 def _esc(s) -> str:
+    """Escape a measurement, tag or field name for InfluxDB line protocol."""
     return str(s).replace("\\", "\\\\").replace(",", r"\,").replace("=", r"\=").replace(" ", r"\ ")
 
 
 def _field(v) -> str:
+    """A field value in InfluxDB line protocol (ints get an 'i' suffix, strings are quoted)."""
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, int):
@@ -165,6 +171,7 @@ def _field(v) -> str:
 
 
 def line_protocol(measurement: str, tags: dict, fields: dict, ts: float) -> str | None:
+    """One InfluxDB point: 'measurement,tag=v field=v timestamp_ms'. None if no field has a value."""
     fields = {k: v for k, v in fields.items()
               if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
     if not fields:
@@ -191,6 +198,7 @@ class InfluxWriter:
         self.headers = {"Content-Type": "text/plain; charset=utf-8", "Authorization": f"Token {INFLUX_TOKEN}"}
 
     def start(self):
+        """Start the sender thread (only if INFLUX_URL is set)."""
         if self.enabled:
             log.info("InfluxDB logging to %s", INFLUX_URL)
             self._thread.start()
@@ -198,6 +206,7 @@ class InfluxWriter:
             log.info("InfluxDB disabled (set INFLUX_URL to enable)")
 
     def write(self, measurement: str, tags: dict, fields: dict, ts: float | None = None):
+        """Queue one point. Never blocks: if the queue is full, the point is dropped."""
         if not self.enabled:
             return
         line = line_protocol(measurement, tags, fields, ts if ts is not None else time.time())
@@ -208,11 +217,14 @@ class InfluxWriter:
                 pass
 
     def stop(self):
+        """Stop the sender thread, giving it up to 5 s to send what's queued."""
         if self.enabled:
             self._stop.set()
             self._thread.join(timeout=5)
 
     def _run(self):
+        """Sender thread: collect queued points and send up to 5000 per request. On a
+        failure, keep them and retry, waiting 1 s, 2 s, 4 s ... up to 30 s."""
         backoff = 1.0
         while True:
             try:
@@ -256,6 +268,7 @@ class InfluxWriter:
             return False, True
 
     def _log_error(self, msg: str):
+        """Log at most one warning every 30 s, so a dead database doesn't flood the log."""
         now = time.monotonic()
         if now - self._last_error_log > 30:
             self._last_error_log = now
@@ -271,6 +284,7 @@ class EventLog:
         self._lock = threading.Lock()
 
     def write(self, record: dict):
+        """Append one record as a line of JSON."""
         line = json.dumps(record, separators=(",", ":"))
         with self._lock:
             try:
@@ -313,6 +327,7 @@ class Ctrl:
 
 
 def make_mqtt_client(client_id: str) -> mqtt.Client:
+    """An MQTT client that works with both paho-mqtt 2.x and 1.x."""
     try:
         return mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)  # paho-mqtt 2.x
     except AttributeError:
@@ -321,6 +336,8 @@ def make_mqtt_client(client_id: str) -> mqtt.Client:
 
 # --------------------------------------------------------------------------- hub
 class Hub:
+    """Listens to every ESP32 and controller through the broker, logs what they
+    do, and sends each ESP32 its trip limits."""
     def __init__(self, host: str, port: int, devices: list[str], data_dir: Path, limits_file: Path):
         self.host, self.port = host, port
         self.limits_file = limits_file
@@ -344,6 +361,9 @@ class Hub:
 
     # ----------------------------------------------------------------- main loop
     def run(self):
+        """Main loop until stop(): every 0.5 s check for missing heartbeats, every 2 s
+        reload device_limits.json if it changed, and log a summary every minute.
+        MQTT messages are handled on paho's own thread (loop_start)."""
         log.info("Hub starting; broker %s:%d; expecting %s", self.host, self.port,
                  ", ".join(self.devices) or "any ESP32")
         self._check_limits_file()
@@ -370,6 +390,7 @@ class Hub:
             self.influx.stop()
 
     def stop(self, *_):
+        """Signal handler for Ctrl-C and systemctl stop."""
         self._stop.set()
 
     def _watch(self, now: float):
@@ -396,6 +417,8 @@ class Hub:
 
     # ----------------------------------------------------------------- MQTT
     def _on_connect(self, client, userdata, flags, rc, properties=None):
+        """Connected (also after every reconnect): subscribe to every ESP32 and
+        controller topic, and send each known ESP32 its limits."""
         if rc != 0:
             log.error("MQTT connect refused: %s (check MQTT_PASSWORD in /etc/safety-hub.env)", rc)
             return
@@ -408,6 +431,7 @@ class Hub:
             self._publish_limits(dev_id)
 
     def _on_disconnect(self, client, userdata, *args):
+        """paho reconnects by itself; just log it."""
         if not self._stop.is_set():
             log.warning("Lost the MQTT broker; reconnecting")
 
@@ -445,6 +469,8 @@ class Hub:
         return d, True
 
     def _handle_heartbeat(self, dev_id: str, hb: dict):
+        """iot/<id>/heartbeat, every second: count missed heartbeats from the sequence
+        numbers, log state changes, and send the readings to InfluxDB."""
         with self.lock:
             d, new = self._device(dev_id)
             seq = _int(hb.get("seq"))
@@ -486,6 +512,8 @@ class Hub:
         })
 
     def _handle_event(self, dev_id: str, ev: dict):
+        """iot/<id>/event: count trips by cause, time to ACK and reboots, then log and
+        record the event at the time it happened on the ESP32 (ageMs)."""
         name = str(ev.get("event", "?"))
         cause = ev.get("cause")
         age_ms = _num(ev.get("ageMs")) or 0.0
@@ -525,6 +553,7 @@ class Hub:
                      ack_s=ack_s, detail=ev.get("detail"), when=when, extra=ev)
 
     def _handle_status(self, dev_id: str, text: str, retained: bool):
+        """iot/<id>/status: ONLINE, or OFFLINE (published by the broker when an ESP32 vanishes)."""
         with self.lock:
             d, new = self._device(dev_id)
             previous, d.online = d.online, (text == "ONLINE")
@@ -537,6 +566,8 @@ class Hub:
 
     # ----------------------------------------------------------------- controllers
     def _handle_ctrl(self, name: str, kind: str, data: dict, retained: bool):
+        """ctrl/<name>/heartbeat and ctrl/<name>/status. A SHUTDOWN within 60 s of a TRIP
+        gives how long that controller took to confirm it had shut down."""
         state = str(data.get("state", "?"))
         confirm_ms = None
         with self.lock:
@@ -587,6 +618,7 @@ class Hub:
     # ----------------------------------------------------------------- logging
     def _record(self, source: str, event: str, cause=None, value=None, limit=None, ack_s=None,
                 confirm_ms=None, detail=None, when: float | None = None, extra: dict | None = None):
+        """Write one event to events.jsonl and InfluxDB."""
         when = when if when is not None else time.time()
         record = {"time": iso(when), "device": source, "event": event}
         if extra:
@@ -603,6 +635,8 @@ class Hub:
 
     # ----------------------------------------------------------------- limits
     def _write_limits_template(self):
+        """First start: create device_limits.json with the defaults and an empty
+        entry for each expected ESP32."""
         template = {
             "_help": ("Trip limits pushed to each ESP32. 'default' applies to every device; "
                       "a device entry overrides only the keys it lists. Saved edits are sent "
@@ -616,6 +650,8 @@ class Hub:
         log.info("Created %s with default limits", self.limits_file)
 
     def _check_limits_file(self):
+        """Reload device_limits.json if it changed since the last check, and send
+        every ESP32 its limits."""
         try:
             if not self.limits_file.exists():
                 self._write_limits_template()
@@ -637,6 +673,8 @@ class Hub:
             self._publish_limits(dev_id)
 
     def limits_for(self, dev_id: str) -> dict | None:
+        """This ESP32's limits: the defaults, then the file's "default" entry, then its
+        own entry. None if any value is invalid (then nothing is sent)."""
         merged = {**DEFAULT_LIMITS, **self._file_limits.get("default", {}), **self._file_limits.get(dev_id, {})}
         limits, problems = clean_limits(merged)
         if problems:
@@ -645,6 +683,7 @@ class Hub:
         return limits
 
     def _publish_limits(self, dev_id: str):
+        """Send one ESP32 its limits on iot/<id>/config."""
         limits = self.limits_for(dev_id)
         if limits is None or not self.client.is_connected():
             return                      # _on_connect publishes everything again
@@ -654,6 +693,8 @@ class Hub:
 
     # ----------------------------------------------------------------- summary
     def _log_summary(self):
+        """Once a minute: each ESP32's state, readings, trips and ACK times, and each
+        controller's state and shutdowns."""
         with self.lock:
             parts = []
             for d in self.devices.values():
@@ -674,6 +715,7 @@ class Hub:
 
 # --------------------------------------------------------------------------- CLI
 def main() -> int:
+    """Parse the command line, set up logging, and run the hub until it's stopped."""
     parser = argparse.ArgumentParser(description="Safety interlock data hub for the Raspberry Pi")
     parser.add_argument("--broker", default=MQTT_HOST, help="MQTT broker host (default: %(default)s)")
     parser.add_argument("--port", type=int, default=MQTT_PORT)

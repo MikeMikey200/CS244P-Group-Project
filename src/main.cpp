@@ -67,6 +67,8 @@
 #include "oled.h"
 #include "console.h"
 
+// Why the chip last restarted. Sent with the BOOT event, so the Pi's log shows
+// crashes, brownouts and watchdog resets.
 static const char* resetReasonName() {
   switch (esp_reset_reason()) {
     case ESP_RST_POWERON:  return "POWER_ON";

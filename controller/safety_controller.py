@@ -72,6 +72,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")   # no '/', '+' or '#': names go into 
 # --------------------------------------------------------------------------- settings
 @dataclass
 class Settings:
+    """Everything read from controller.env (see load_settings)."""
     host: str
     port: int
     name: str           # this machine's controller name; also its MQTT username
@@ -123,10 +124,12 @@ def load_settings(config: Path | None, devices_arg: str | None) -> Settings:
 
 
 def iso(ts: float) -> str:
+    """A time.time() value as an ISO-8601 UTC string, for the checkpoint file."""
     return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds")
 
 
 def _num(x):
+    """A number from JSON, as a float, or None (also for bools)."""
     return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
@@ -156,15 +159,18 @@ class EquipmentJob:
         self._thread = threading.Thread(target=self._run, name="job", daemon=True)
 
     def start(self):
+        """Start the job thread. The job stays halted until permit()."""
         self._thread.start()
 
     def halt(self):
+        """Ask the job to stop now. Safe from any thread, and harmless if already halted."""
         if not self._halt.is_set():
             self._halt_requested = time.monotonic()
             self._go.clear()
             self._halt.set()
 
     def permit(self):
+        """Let the job run (or resume)."""
         self._halt.clear()
         self._go.set()
 
@@ -176,18 +182,21 @@ class EquipmentJob:
         return not self.running
 
     def shutdown(self):
+        """Stop the job for good and wait for its thread to finish (it saves first)."""
         self.halt()
         self._shutdown.set()
         self._go.set()
         self._thread.join(timeout=5)
 
     def _load(self) -> int:
+        """Progress from the checkpoint file, or 0 if there isn't a valid one."""
         try:
             return int(json.loads(self.checkpoint.read_text())["progress"])
         except (OSError, ValueError, KeyError, TypeError):
             return 0
 
     def _save(self):
+        """Write the checkpoint: to a temporary file first, then rename it over the old one."""
         data = {"progress": self.progress, "saved_at": iso(time.time())}
         tmp = self.checkpoint.with_suffix(".tmp")
         try:
@@ -200,6 +209,8 @@ class EquipmentJob:
         self.progress += 1                    # one unit of real work would go here
 
     def _run(self):
+        """Job thread: one step every STEP_S while permitted and a checkpoint every
+        CHECKPOINT_EVERY_S. On halt: save, then report through on_stopped."""
         last_checkpoint = time.monotonic()
         while not self._shutdown.is_set():
             if self._halt.is_set():
@@ -225,6 +236,7 @@ class EquipmentJob:
 
 # --------------------------------------------------------------------------- ESP32s
 class Device:
+    """What this controller knows about one ESP32 it depends on."""
     def __init__(self, dev_id: str):
         self.id = dev_id
         self.state = "UNKNOWN"
@@ -238,6 +250,7 @@ class Device:
 
 
 def make_mqtt_client(client_id: str) -> mqtt.Client:
+    """An MQTT client that works with both paho-mqtt 2.x and 1.x."""
     try:
         return mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)  # paho-mqtt 2.x
     except AttributeError:
@@ -245,6 +258,7 @@ def make_mqtt_client(client_id: str) -> mqtt.Client:
 
 
 def describe_trip(ev: dict) -> str:
+    """Trip details for the log, e.g. 'TILT 31.2 (limit 25.0)'."""
     text = str(ev.get("cause", "?"))
     if _num(ev.get("value")) is not None:
         text += f" {ev['value']}"
@@ -255,6 +269,8 @@ def describe_trip(ev: dict) -> str:
 
 # --------------------------------------------------------------------------- controller
 class Controller:
+    """Connects to the broker, watches this machine's ESP32s, and runs, pauses or
+    shuts down the job."""
     def __init__(self, s: Settings):
         self.s = s
         self.topic_checkin = f"ctrl/{s.name}/heartbeat"
@@ -284,6 +300,9 @@ class Controller:
 
     # ----------------------------------------------------------------- main loop
     def run(self) -> int:
+        """Main loop, every 0.1 s (sooner when woken): shut down if a trip arrived;
+        otherwise check the ESP32s (_supervise), check in every second, and log a
+        summary every minute. Returns the exit code."""
         log.info("Controller '%s' protected by %s; broker %s:%d",
                  self.s.name, ", ".join(self.devices), self.s.host, self.s.port)
         self.job.start()
@@ -311,10 +330,13 @@ class Controller:
         return self.exit_code
 
     def stop(self, *_):
+        """Signal handler for Ctrl-C and SIGTERM."""
         self._stop.set()
         self._wake.set()
 
     def _close(self):
+        """On the way out: stop the job and save. Unless this is a safety shutdown
+        (already reported), tell the ESP32s we stopped on purpose, so they forget us."""
         self.job.shutdown()                  # halts and saves, if it hasn't already
         if self.exit_code != EXIT_SAFETY_SHUTDOWN:
             log.info("Stopped by the user: job stopped and data saved")
@@ -332,6 +354,8 @@ class Controller:
         self._wake.set()
 
     def _safety_shutdown(self):
+        """Finish a safety shutdown: wait for the job to save, report SHUTDOWN to the
+        ESP32s and the hub, and set exit code 3."""
         dev_id, ev, arrived = self.trip
         saved = self.job.wait_stopped(timeout=5)
         stop_ms = (time.monotonic() - arrived) * 1000
@@ -348,6 +372,8 @@ class Controller:
         self.exit_code = EXIT_SAFETY_SHUTDOWN
 
     def _publish_and_wait(self, topic: str, payload: str, retain: bool = False, timeout: float = 3.0) -> bool:
+        """Publish with QoS 1 and wait up to `timeout` s for the broker to confirm.
+        False if not connected or not confirmed."""
         if not self.client.is_connected():
             return False
         try:
@@ -359,6 +385,8 @@ class Controller:
 
     # ----------------------------------------------------------------- pause / resume
     def _pause(self, reason: str):
+        """Halt the job until every ESP32 is healthy again. While already paused, a
+        new reason is just logged and reported."""
         with self.lock:
             was_paused, old_reason = self.paused, self.pause_reason
             self.paused, self.pause_reason = True, reason
@@ -374,6 +402,7 @@ class Controller:
         self._check_in()
 
     def _resume(self):
+        """Every ESP32 has looked healthy for RESUME_STABLE_S: let the job run again."""
         with self.lock:
             if not self.paused:
                 return
@@ -384,6 +413,7 @@ class Controller:
         self._check_in()
 
     def _on_job_stopped(self, reaction_s: float, progress: int):
+        """Called by the job thread once the job has stopped and saved."""
         log.info("Job stopped at step %d and data saved, %.0f ms after the stop request",
                  progress, reaction_s * 1000)
 
@@ -431,9 +461,11 @@ class Controller:
 
     # ----------------------------------------------------------------- MQTT
     def _status(self, state: str, **extra) -> str:
+        """JSON for ctrl/<name>/status. "devices" tells each ESP32 whether we depend on it."""
         return json.dumps({"state": state, "devices": list(self.devices), **extra})
 
     def _check_in(self):
+        """ctrl/<name>/heartbeat: RUN or PAUSED (and why). Sent every second and on every change."""
         with self.lock:
             payload = {
                 "state": "PAUSED" if self.paused else "RUN",
@@ -446,6 +478,7 @@ class Controller:
             self.client.publish(self.topic_checkin, json.dumps(payload), qos=0)
 
     def _on_connect(self, client, userdata, flags, rc, properties=None):
+        """Connected (also after a reconnect): subscribe to this machine's ESP32s and announce ONLINE."""
         if rc != 0:
             log.error("MQTT connect refused: %s (check MQTT_USER / MQTT_PASSWORD in controller.env)", rc)
             return
@@ -458,6 +491,7 @@ class Controller:
         self._check_in()
 
     def _on_disconnect(self, client, userdata, *args):
+        """paho reconnects by itself. Without heartbeats, _supervise pauses the job after 3 s."""
         if not self._stop.is_set() and not self.trip:
             log.warning("Lost the MQTT broker; reconnecting (the job pauses after %.0f s)", HEARTBEAT_TIMEOUT_S)
 
@@ -483,6 +517,8 @@ class Controller:
             log.exception("Bad message on %s: %r", msg.topic, msg.payload[:200])
 
     def _handle_heartbeat(self, d: Device, hb: dict):
+        """An ESP32's heartbeat: its state and readings. TRIPPED after we saw it running
+        means we missed the TRIP event, so shut down anyway."""
         state, cause = str(hb.get("state", "UNKNOWN")), str(hb.get("cause", ""))
         with self.lock:
             d.last_hb = time.monotonic()
@@ -502,6 +538,7 @@ class Controller:
             self._request_shutdown(d.id, {"cause": cause})
 
     def _handle_event(self, d: Device, ev: dict):
+        """An ESP32's event. TRIP means shut down now; the others are only logged."""
         name = str(ev.get("event", "?"))
         if name == "TRIP":
             # Every TRIP is a hazard (a reboot is a BOOT event, not a TRIP).
@@ -522,6 +559,7 @@ class Controller:
             log.info("%s: %s %s", d.id, name, ev.get("detail", ""))
 
     def _handle_status(self, d: Device, text: str):
+        """An ESP32's ONLINE, or OFFLINE (published by the broker when the ESP32 vanished)."""
         with self.lock:
             previous, d.online = d.online, (text == "ONLINE")
             if not d.online:
@@ -530,6 +568,7 @@ class Controller:
             log.info("%s: %s", d.id, text)
 
     def _log_summary(self):
+        """Once a minute: our state, job progress, and each ESP32's state and readings."""
         with self.lock:
             parts = [("PAUSED (" + self.pause_reason + ")" if self.paused else "RUNNING")
                      + f" | job step {self.job.progress}"]
@@ -540,6 +579,7 @@ class Controller:
 
 # --------------------------------------------------------------------------- CLI
 def main() -> int:
+    """Read and check the settings, then run the controller. Returns the exit code."""
     parser = argparse.ArgumentParser(description="Safety interlock equipment controller")
     parser.add_argument("--config", type=Path,
                         help="settings file (default: controller.env next to this script)")

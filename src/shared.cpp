@@ -1,5 +1,12 @@
+// =============================================================================
+//  Hand-over between the safety task and loop() (see shared.h). The Snapshot,
+//  limits and upright reference are copied under one spinlock, held only for
+//  the copy, so neither task ever sees a half-written value. Events go
+//  through a FreeRTOS queue that never blocks.
+// =============================================================================
 #include "shared.h"
 
+// Events the safety task can queue before loop() picks them up
 constexpr int EVENT_QUEUE_LEN = 24;
 
 static portMUX_TYPE shareMux = portMUX_INITIALIZER_UNLOCKED;   // guards the three variables below
@@ -14,6 +21,7 @@ std::atomic<uint32_t> safetyCycles{0};
 
 void sharedBegin() { eventQueue = xQueueCreate(EVENT_QUEUE_LEN, sizeof(Event)); }
 
+// Safety task, every cycle
 void writeSnapshot(const Snapshot& s) {
   portENTER_CRITICAL(&shareMux);
   // Peaks keep their maximum until a heartbeat collects them with readSnapshot(true).
@@ -25,6 +33,7 @@ void writeSnapshot(const Snapshot& s) {
   portEXIT_CRITICAL(&shareMux);
 }
 
+// loop(): the latest snapshot
 Snapshot readSnapshot(bool resetPeaks) {
   portENTER_CRITICAL(&shareMux);
   Snapshot s = shared;
@@ -61,6 +70,8 @@ bool takeNewUpright(Vec3& ref) {
   return true;
 }
 
+// Queue an event for loop() to print and send. Never waits: if the queue is
+// full the event is dropped (the trip itself has already happened).
 void pushEvent(EvType type, Cause cause, float value, float limit, const char* detail, uint32_t ackMs) {
   Event e{};
   e.type = type; e.cause = cause; e.value = value; e.limit = limit;

@@ -1,3 +1,8 @@
+// =============================================================================
+//  MPU-6050 driver (see mpu6050.h). Uses the chip's registers over I2C
+//  directly instead of a library, so every setting is visible here and every
+//  failed read is reported: the safety task trips on repeated failures.
+// =============================================================================
 #include <Wire.h>
 #include "mpu6050.h"
 #include "iot_pins.h"
@@ -15,6 +20,7 @@ constexpr float   ACCEL_LSB_PER_G  = 4096.0f;
 constexpr uint8_t GYRO_CFG_500DPS  = 0x08;  // +/-500 deg/s
 constexpr float   GYRO_LSB_PER_DPS = 65.5f;
 
+// Write one register
 static bool mpuWriteReg(uint8_t reg, uint8_t value) {
   Wire.beginTransmission(IoTPins::MPU6050_ADDR);
   Wire.write(reg);
@@ -32,6 +38,8 @@ static bool mpuReadRegs(uint8_t reg, uint8_t* buf, uint8_t len) {
   return true;
 }
 
+// Wake the chip and set rate, filter and ranges, then read the accelerometer
+// range back to prove the writes landed (see mpu6050.h).
 bool mpuConfigure(uint8_t* whoOut) {
   bool ok = mpuWriteReg(MPU_PWR_MGMT_1, 0x01)            // wake up, clock from X gyro PLL
          && mpuWriteReg(MPU_SMPLRT_DIV, 4)               // 1 kHz / (1 + 4) = 200 Hz
@@ -46,8 +54,11 @@ bool mpuConfigure(uint8_t* whoOut) {
   return ok;
 }
 
+// All 14 sample bytes in one read, so every value comes from the same instant
 bool mpuReadSample(uint8_t* raw) { return mpuReadRegs(MPU_ACCEL_XOUT_H, raw, MPU_SAMPLE_BYTES); }
 
+// Each value is a signed 16-bit big-endian number. Dividing by the scale for
+// the chosen range gives g (accelerometer) or deg/s (gyro).
 void decodeRaw(const uint8_t* raw, Vec3& accG, Vec3& gyroDps) {
   int16_t r[7];
   for (int i = 0; i < 7; i++) r[i] = (int16_t)((raw[2 * i] << 8) | raw[2 * i + 1]);

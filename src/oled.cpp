@@ -1,3 +1,11 @@
+// =============================================================================
+//  The status screen (see oled.h), redrawn 5 times a second by loop().
+//  128x64 pixels = 8 lines of 21 characters:
+//    1  device id and state             5  impact peak / limit
+//    2  trip cause, value / limit       6  what to do next (ACK, wait, ...)
+//    3  tilt / limit                    7  Wi-Fi, MQTT, controllers
+//    4  vibration / limit               8  temperature, trip count
+// =============================================================================
 #include <WiFi.h>
 #include "oled.h"
 #include "iot_display.h"
@@ -7,6 +15,7 @@
 #include "shared.h"
 #include "network.h"
 
+// false if the display didn't start: then every function here does nothing
 static bool displayOk = false;
 
 bool oledBegin() {
@@ -14,10 +23,12 @@ bool oledBegin() {
   return displayOk;
 }
 
+// Two lines of text during boot, e.g. "Calibrating..."
 void oledMessage(const char* line1, const char* line2) {
   if (displayOk) iotDisplayLines(line1, line2);
 }
 
+// Shorter cause names, so the trip line fits the 21-character width
 static const char* causeShort(Cause c) {
   switch (c) {
     case Cause::VIBRATION: return "VIB";
@@ -26,6 +37,7 @@ static const char* causeShort(Cause c) {
   }
 }
 
+// Redraw the whole screen from the latest Snapshot (layout at the top of this file)
 void oledDraw() {
   if (!displayOk) return;
   const Snapshot s = readSnapshot(false);

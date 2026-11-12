@@ -28,14 +28,18 @@ constexpr int SERVO_CH = 2, SERVO_HZ = 50, SERVO_RES_BITS = 16;  // LEDC timer 1
 constexpr int SERVO_MIN_US = 600, SERVO_MAX_US = 2400;
 constexpr int BUZZER_CH = 4;                                     // LEDC timer 2 (separate from the servo)
 
+// Servo: a pulse width in microseconds as a 16-bit duty value at 50 Hz (20 ms
+// period), and an angle mapped onto SERVO_MIN_US..SERVO_MAX_US.
 static uint32_t usToDuty(int us) { return (uint32_t)us * 65536 / 20000; }
 static void servoWriteDeg(int deg) {
   ledcWrite(SERVO_CH, usToDuty(map(deg, 0, 180, SERVO_MIN_US, SERVO_MAX_US)));
 }
 
 // ============================ SAFETY TASK STATE ==============================
+// Optional BMP280: enclosure temperature and pressure, for the heartbeat.
 static Adafruit_BMP280 bmp(&Wire);
 
+// Trip state. sfLim is this task's copy of the limits, refreshed every cycle.
 static Limits   sfLim;
 static State    sfState     = State::TRIPPED;   // fail safe: always start tripped
 static Cause    sfCause     = Cause::BOOT;
@@ -44,6 +48,7 @@ static uint32_t sfTripAtMs  = 0;
 static uint32_t sfTripCount = 0;
 static uint32_t sfRejectAtMs = 0;
 
+// Tilt filter and the latest readings
 static Vec3  gyroBias{0, 0, 0};
 static Vec3  up{0, 0, 1};        // filtered "up" direction in the sensor's frame (unit vector)
 static Vec3  upRef{0, 0, 1};     // what "upright" looks like; set by CAL, saved in flash
@@ -51,11 +56,15 @@ static bool  filterInit = false;
 static Vec3  accG{0, 0, 0};
 static float tiltDeg = 0, dynG = 0, vibRms = 0, peakDynG = 0;
 
+// Sensor health: failed reads in a row, identical samples in a row (frozen),
+// and good samples in a row while recovering
 static bool     sensorOk = false;
 static uint16_t readFails = 0, frozenSamples = 0, goodRun = 0;
 static uint8_t  lastRaw[MPU_SAMPLE_BYTES] = {0};
 static uint32_t lastReinitMs = 0;
 
+// Detection: how long each reading has been over its limit, since when
+// conditions have been normal (for ACK), and the early-warning timers
 static bool     tiltOver = false;
 static uint32_t tiltOverSinceMs = 0;
 static uint16_t vibOverWindows = 0;
@@ -66,17 +75,21 @@ static const char* notReadyWhy = "SETTLING";
 static uint32_t warnLastMs = 0, lastWarnEventMs = 0;
 static bool     warnEverSent = false;
 
+// Running sums for the current 1-s vibration window (per axis: sum and sum of squares)
 static double   vsx = 0, vsy = 0, vsz = 0, vsxx = 0, vsyy = 0, vszz = 0;
 static uint16_t vibN = 0;
 
+// BMP280 readings (once a second) and the slowest cycle time (for the heartbeat)
 static bool     bmpOk = false;
 static float    tempC = NAN, pressHpa = NAN;
 static uint32_t lastBmpMs = 0;
 static uint32_t maxCycleUs = 0;
 
+// Buttons. count = samples in a row that the pin has disagreed with `down` (debouncing).
 struct Button { uint8_t pin; uint8_t count; bool down; };
 static Button btnAck{BTN_ACK, 0, false}, btnEstop{BTN_ESTOP, 0, false};
 
+// What the buzzer and servo were last set to, so they're only written on a change
 static uint16_t buzzerHz = 0;
 static int      servoDeg = -1;
 
@@ -91,6 +104,8 @@ static bool buttonPressed(Button& b) {
   return raw;
 }
 
+// Lock out: TRIPPED, plus a TRIP event, which is every controller's order to
+// shut down. Only the first cause counts until the operator ACKs.
 static void trip(Cause cause, float value, float limit, uint32_t now) {
   if (sfState == State::TRIPPED) return;   // first cause wins until ACK
   sfState = State::TRIPPED;
@@ -183,6 +198,9 @@ static bool sensorStep(float dt, uint32_t now) {
   return true;
 }
 
+// Compare the readings with the limits: trip, raise or clear the early
+// warning, and track how long conditions have been normal (ACK needs
+// ACK_STABLE_MS of normal readings).
 static void detectStep(uint32_t now, bool windowDone) {
   const Limits& L = sfLim;
 
@@ -242,6 +260,9 @@ static void detectStep(uint32_t now, bool windowDone) {
   else if (now - normalSinceMs < ACK_STABLE_MS) notReadyWhy = "SETTLING";
 }
 
+// ACK resets a trip, but only when it's safe; otherwise it's refused and the
+// OLED says why. E-stop and the console's TRIP trip at once; CAL takes the
+// current orientation as upright.
 static void buttonStep(uint32_t now) {
   const bool ready = (now - normalSinceMs >= ACK_STABLE_MS) && sensorOk && filterInit;
 
@@ -273,6 +294,7 @@ static void buttonStep(uint32_t now) {
   }
 }
 
+// LEDs, lockout servo and buzzer follow the state (LED meanings: see main.cpp).
 static void outputStep(uint32_t now) {
   const bool tripped = sfState == State::TRIPPED;
   const bool ready   = (now - normalSinceMs >= ACK_STABLE_MS) && sensorOk && filterInit;
@@ -322,6 +344,9 @@ static void publishSnapshot(uint32_t now) {
 }
 
 // =================================== TASK ====================================
+// Runs forever, every SAMPLE_PERIOD_MS. vTaskDelayUntil keeps the period
+// fixed however long a cycle takes, and dt (the real time since the last
+// cycle) feeds the tilt filter.
 void safetyTask(void*) {
   esp_task_wdt_add(nullptr);           // the hardware watchdog now watches this task
   TickType_t lastWake = xTaskGetTickCount();
@@ -354,6 +379,8 @@ void safetyTask(void*) {
 }
 
 // ================================ BOOT SETUP =================================
+// Outputs straight into lockout: red LED on, servo to the lockout position,
+// buzzer silent. Buttons use the internal pull-ups (pressed = LOW).
 void safetyBeginOutputs() {
   for (uint8_t p : {LED_RED, LED_YELLOW, LED_GREEN}) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
   digitalWrite(LED_RED, HIGH);
@@ -395,6 +422,7 @@ static void calibrateAtBoot() {
   filterInit = true;
 }
 
+// Sensors, boot calibration and the upright reference (see safety.h).
 void safetyBeginSensors() {
   sfLim = readLimits();
 

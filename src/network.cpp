@@ -48,16 +48,20 @@ static uint32_t hbSeq = 0;
 static uint32_t droppedEvents = 0;
 
 // =============================== OUTGOING ====================================
+// Round to 1, 2 or 3 decimals, to keep the JSON messages short
 static float r1(float x) { return roundf(x * 10.0f) / 10.0f; }
 static float r2(float x) { return roundf(x * 100.0f) / 100.0f; }
 static float r3(float x) { return roundf(x * 1000.0f) / 1000.0f; }
 
+// The limits in effect, added to BOOT and CONFIG events so the Pi's log shows them
 static void addLimitsJson(JsonDocument& doc) {
   const Limits L = readLimits();
   JsonObject o = doc["limits"].to<JsonObject>();
   for (const auto& f : LIMIT_FIELDS) o[f.key] = r3(L.*f.member);
 }
 
+// iot/<id>/heartbeat, every second: state, readings, controller counts and
+// limits. Not queued: while offline it's skipped, and the next one is 1 s away.
 void publishHeartbeat() {
   const Snapshot s = readSnapshot(true);
   const Limits L = readLimits();
@@ -91,6 +95,7 @@ void publishHeartbeat() {
   if (mqttClient.connected()) mqttClient.publish(topicHeartbeat, (const uint8_t*)buf, n, false);
 }
 
+// Send one event on iot/<id>/event. false = not sent (it stays in the outbox).
 static bool publishEvent(const Event& e) {
   JsonDocument doc;
   doc["dev"]   = deviceId;
@@ -109,6 +114,7 @@ static bool publishEvent(const Event& e) {
   return mqttClient.publish(topicEvent, (const uint8_t*)buf, n, false);
 }
 
+// Every event is also printed on the serial console.
 static void printEvent(const Event& e) {
   Serial.printf("[EVENT] %s", evName(e.type));
   if (e.cause != Cause::NONE) Serial.printf(" cause=%s", causeName(e.cause));
@@ -124,6 +130,7 @@ constexpr int OUTBOX_SIZE = 32;
 static Event outbox[OUTBOX_SIZE];
 static int outHead = 0, outCount = 0;
 
+// Move new events from the safety task's queue into the outbox, printing each one.
 static void drainEvents() {
   Event e;
   while (popEvent(e)) {
@@ -138,6 +145,7 @@ static void drainEvents() {
   }
 }
 
+// Send waiting events, oldest first, while connected.
 static void flushOutbox() {
   while (outCount > 0 && mqttClient.connected()) {
     if (!publishEvent(outbox[outHead])) break;
@@ -147,6 +155,8 @@ static void flushOutbox() {
 }
 
 // =============================== INCOMING ====================================
+// New limits from the hub (iot/<id>/config). Every key is range-checked, and
+// one bad value rejects the whole message, so limits never end up half-applied.
 static void applyConfigJson(JsonDocument& doc) {
   Limits cand = readLimits();
   for (const auto& f : LIMIT_FIELDS) {
@@ -165,6 +175,7 @@ static void applyConfigJson(JsonDocument& doc) {
   applyLimits(cand, "mqtt");
 }
 
+// Every incoming message: controller check-ins, or new limits from the hub.
 static void mqttCallback(char* topic, byte* payload, unsigned int length) {
   JsonDocument doc;
   const DeserializationError err = deserializeJson(doc, (const char*)payload, length);
@@ -190,6 +201,8 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
 }
 
 // =============================== CONNECTIONS =================================
+// Log Wi-Fi drops and reconnects. If auto-reconnect hasn't worked after
+// WIFI_RETRY_MS, start the connection over.
 static void wifiService() {
   static bool wasConnected = false;
   static uint32_t lostAtMs = 0;
@@ -213,6 +226,8 @@ static void wifiService() {
   }
 }
 
+// Keep MQTT up: handle incoming messages and send queued events while
+// connected; otherwise try to reconnect every MQTT_RETRY_MS.
 static void mqttService() {
   static uint32_t lastTryMs = 0;
   static bool tried = false;
@@ -264,6 +279,7 @@ static void mqttService() {
 }
 
 // ================================= PUBLIC ====================================
+// iot/<DEVICE_ID>/heartbeat, event, status and config
 static void buildTopics() {
   snprintf(topicHeartbeat, sizeof topicHeartbeat, "iot/%s/heartbeat", deviceId);
   snprintf(topicEvent,     sizeof topicEvent,     "iot/%s/event",     deviceId);
@@ -271,6 +287,7 @@ static void buildTopics() {
   snprintf(topicConfig,    sizeof topicConfig,    "iot/%s/config",    deviceId);
 }
 
+// Start Wi-Fi and set up the MQTT client. Waits for neither.
 void networkBegin() {
   buildTopics();
   WiFi.mode(WIFI_STA);
@@ -288,6 +305,7 @@ void networkBegin() {
   mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
 }
 
+// Every loop(): events out, connection upkeep, controller timeouts.
 void networkService() {
   drainEvents();
   wifiService();
@@ -298,6 +316,7 @@ void networkService() {
   ctrlLinkOk = mqttClient.connected() && c.known() > 0 && c.lost == 0;
 }
 
+// Connection state for the OLED and the STATUS command
 NetStatus networkStatus() {
   NetStatus n;
   n.wifi          = WiFi.status() == WL_CONNECTED;

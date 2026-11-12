@@ -6,11 +6,17 @@
 #include <Arduino.h>
 #include <math.h>
 
+// NORMAL and WARNING let the equipment run; TRIPPED locks it out until ACK.
 enum class State : uint8_t { NORMAL, WARNING, TRIPPED };
+// Why it tripped. BOOT: just started, waiting for the first ACK. SENSOR: the
+// MPU-6050 stopped answering or its data froze. MANUAL: the E-stop button or
+// the console's TRIP command.
 enum class Cause : uint8_t { NONE, BOOT, TILT, VIBRATION, IMPACT, SENSOR, MANUAL };
+// Events published on iot/<id>/event and printed on the console
 enum class EvType : uint8_t { BOOT, TRIP, ACK, ACK_REJECTED, WARNING, SENSOR_RECOVERED,
                               CALIBRATED, CONFIG, CONFIG_REJECTED };
 
+// Names used in MQTT messages, on the console and on the OLED
 inline const char* stateName(State s) {
   switch (s) {
     case State::NORMAL:  return "NORMAL";

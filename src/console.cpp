@@ -1,3 +1,9 @@
+// =============================================================================
+//  Serial console (see console.h). Type commands in the serial monitor at
+//  115200 baud. Read-only apart from CAL and TRIP, and even those only set a
+//  flag that the safety task acts on: only the safety task changes the safety
+//  state. There is no command to reset a trip.
+// =============================================================================
 #include <Arduino.h>
 #include "console.h"
 #include "config.h"
@@ -7,9 +13,11 @@
 #include "network.h"
 #include "controllers.h"
 
+// A normal reply, or an error starting with "ERR"
 static void reply(const String& msg) { Serial.println(msg); }
 static void error(const String& msg) { Serial.print("ERR "); Serial.println(msg); }
 
+// HELP, also printed once at boot
 void consolePrintHelp() {
   Serial.println("Commands (case-insensitive):");
   Serial.println("  HELP                 this list");
@@ -22,6 +30,7 @@ void consolePrintHelp() {
   Serial.println("Reset a trip with the ACK button on the device (button 1).");
 }
 
+// LIMITS: each limit with its unit and allowed range
 static void printLimits() {
   const Limits L = readLimits();
   for (const auto& f : LIMIT_FIELDS) {
@@ -29,6 +38,7 @@ static void printLimits() {
   }
 }
 
+// STATUS: state, live readings, network, and the controllers that checked in
 static void printStatus() {
   const Snapshot s = readSnapshot(false);
   const NetStatus net = networkStatus();
@@ -76,6 +86,8 @@ static int tokenize(const String& line, String tok[], int maxTok) {
   return n;   // may be maxTok+1: "too many words"
 }
 
+// Run one command line. CAL and TRIP set a flag that the safety task picks
+// up within 5 ms.
 static void handleCommand(String line) {
   line.trim();
   line.toUpperCase();
@@ -119,6 +131,8 @@ static void handleCommand(String line) {
   error("unknown command '" + line + "'. Type HELP");
 }
 
+// Every loop(): read whatever has arrived without waiting; run a command at
+// each newline.
 void consolePoll() {
   static String buf;
   while (Serial.available()) {

@@ -1,10 +1,18 @@
+// =============================================================================
+//  The controllers that depend on this ESP32 (see controllers.h). network.cpp
+//  passes in every ctrl/<name>/heartbeat and ctrl/<name>/status message; this
+//  file keeps each controller's latest state and marks it LOST when it goes
+//  quiet. For display only: nothing here affects the safety state.
+// =============================================================================
 #include "controllers.h"
 #include "config.h"
 #include "network.h"   // deviceId
 
+// Fixed-size table, so nothing is allocated at run time. Order doesn't matter.
 static CtrlInfo table[MAX_CONTROLLERS];
 static int count = 0;
 
+// Name for the console
 const char* ctrlStateName(CtrlState s) {
   switch (s) {
     case CtrlState::RUN:      return "RUN";
@@ -22,6 +30,7 @@ static bool dependsOnThisDevice(JsonDocument& doc) {
   return false;
 }
 
+// Index of the controller with this name, or -1
 static int find(const char* name) {
   for (int i = 0; i < count; i++) if (strcmp(table[i].name, name) == 0) return i;
   return -1;
@@ -49,6 +58,8 @@ static int add(const char* name) {
   return i;
 }
 
+// One message from controller <name>: work out its new state and log changes.
+// STOPPED (closed with Ctrl-C), or no longer listing this ESP32, removes it.
 void controllersOnMessage(const char* name, bool isStatus, JsonDocument& doc) {
   const char* state = doc["state"] | "";
   int i = find(name);
@@ -97,6 +108,8 @@ void controllersOnMessage(const char* name, bool isStatus, JsonDocument& doc) {
   c.state = next;
 }
 
+// Every loop(): a controller that was checking in but has been silent for
+// CTRL_TIMEOUT_MS is LOST (the yellow LED blinks).
 void controllersSweep() {
   const uint32_t now = millis();
   for (int i = 0; i < count; i++) {
@@ -108,6 +121,7 @@ void controllersSweep() {
   }
 }
 
+// How many controllers are in each state
 CtrlCounts controllersCount() {
   CtrlCounts n;
   for (int i = 0; i < count; i++) {
@@ -121,6 +135,7 @@ CtrlCounts controllersCount() {
   return n;
 }
 
+// A copy of the table, for the STATUS command
 int controllersList(CtrlInfo* out, int max) {
   const int n = count < max ? count : max;
   for (int i = 0; i < n; i++) out[i] = table[i];
