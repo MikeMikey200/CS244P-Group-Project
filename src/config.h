@@ -13,17 +13,13 @@ constexpr char FW_VERSION[] = "1.2.0";
 //   MPU-6050 on I2C (SDA 21, SCL 22, 0x68)   BMP280 on I2C (0x76), optional
 //   Red LED 2, Yellow LED 4, Green LED 15    Passive buzzer 27
 //   Button 1 (GPIO 32) = ACK / reset         Button 2 (GPIO 33) = manual E-stop
-//   Servo 13 = lockout arm                   SPI OLED (CS 5, DC 16, RST 17)
+//   SPI OLED (CS 5, DC 16, RST 17)
 // The pin numbers come from the kit's pin map, include/iot_pins.h.
 constexpr uint8_t LED_RED    = IoTPins::LED_1;
 constexpr uint8_t LED_YELLOW = IoTPins::LED_2;
 constexpr uint8_t LED_GREEN  = IoTPins::LED_3;
 constexpr uint8_t BTN_ACK    = IoTPins::BUTTON_1;
 constexpr uint8_t BTN_ESTOP  = IoTPins::BUTTON_2;
-
-// Lockout arm positions (degrees)
-constexpr int SERVO_RUN_DEG     = 90;
-constexpr int SERVO_LOCKOUT_DEG = 0;
 
 // ================================ SAFETY TASK ================================
 constexpr uint32_t SAMPLE_PERIOD_MS       = 5;      // 200 Hz sensor loop
@@ -56,7 +52,8 @@ constexpr uint32_t MQTT_SOCKET_TIMEOUT_S   = 3;     // waiting for the broker's 
 constexpr uint32_t HEARTBEAT_MS            = 1000;
 constexpr uint32_t CTRL_TIMEOUT_MS         = 3000;  // a controller counts as lost after 3 s without a check-in
 constexpr int      MAX_CONTROLLERS         = 8;     // controllers this ESP32 keeps track of
-constexpr uint32_t MQTT_RETRY_MS           = 5000;
+constexpr uint32_t MQTT_BACKOFF_MIN_MS     = 1000;  // MQTT reconnects wait 1 s, 2 s, 4 s ...
+constexpr uint32_t MQTT_BACKOFF_MAX_MS     = 30000; // ... up to 30 s (plus random jitter)
 constexpr uint32_t WIFI_RETRY_MS           = 30000;
 
 // ================================== DISPLAY ==================================

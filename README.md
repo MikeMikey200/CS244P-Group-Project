@@ -3,7 +3,7 @@
 CS244P Fall 2026, Group 13
 
 An ESP32 mounted on a piece of equipment watches for **tilt, shaking and impacts**. When it senses a hazard it
-**locks the equipment out** (buzzer, flashing red LED, a servo lockout arm, the cause on its screen) and tells every
+**locks the equipment out** (buzzer, flashing red LED, the cause on its screen) and tells every
 computer that depends on it to **shut down**. A Raspberry Pi 5 relays the messages and keeps the record. Only a person
 pressing **ACK** on the device, once conditions are safe again, can reset it.
 
@@ -14,7 +14,7 @@ pressing **ACK** on the device, once conditions are safe again, can reset it.
                        ┌──────────────────────────────┐
    ESP32 ─────────────►│  Mosquitto (MQTT broker)     │◄──────────── laptop   safety_controller.py
    sensor, buttons,    │  TLS only, port 8883         │◄──────────── desktop  safety_controller.py
-   LEDs, servo, OLED   │                              │◄──────────── ...      (any number)
+   LEDs, buzzer, OLED  │                              │◄──────────── ...      (any number)
                        │  hub.py: logs everything,    │
                        │  sends the ESP32 its limits  │
                        └──────────────────────────────┘
@@ -31,7 +31,7 @@ open ports.
 2. Each protected computer runs `safety_controller.py`. It checks in every second, and runs its job (a stand-in for
    the equipment's real work) only while every ESP32 it depends on is healthy.
 3. A reading stays over its limit for its minimum time, so the ESP32 **trips**. The buzzer sounds, the red LED flashes,
-   the servo moves to lockout, and a `TRIP` message goes out.
+   and a `TRIP` message goes out.
 4. The broker delivers that `TRIP` to every controller at once. Each one stops its job, saves its progress, reports
    `SHUTDOWN`, and exits with code 3. The hub logs how many milliseconds each one took.
 5. The operator fixes the problem and presses **ACK** on the ESP32. ACK only works after readings have been normal for
@@ -56,7 +56,7 @@ open ports.
 | `src/main.cpp` | `setup()`, `loop()` and the watchdogs. Its header is an overview of the whole firmware |
 | `src/config.h` | Firmware version, pins, and every timing and tuning constant |
 | `src/types.h` | Device states, trip causes, events, 3-D vector math, the shared `Snapshot` |
-| `src/safety.cpp/.h` | The safety task, every 5 ms: sensor, trip detection, buttons, LEDs, buzzer, servo |
+| `src/safety.cpp/.h` | The safety task, every 5 ms: sensor, trip detection, buttons, LEDs, buzzer |
 | `src/mpu6050.cpp/.h` | MPU-6050 driver (I2C registers) |
 | `src/network.cpp/.h` | Wi-Fi, MQTT over TLS, heartbeats, events, limits from the hub |
 | `src/controllers.cpp/.h` | The computers that checked in and depend on this ESP32 (it shows up to 8; any number still get its trips) |
@@ -77,6 +77,8 @@ network call can never delay a trip.
 |---|---|
 | `pi/setup.sh` | One-time setup: Mosquitto with TLS, a private certificate authority, logins, and the hub service |
 | `pi/add_controller.sh` | Creates a login for one more protected computer |
+| `pi/setup_dashboard.sh` | Installs InfluxDB 2 and Grafana on the Pi, gives the hub a write-only token and Grafana a read-only one, and loads the dashboard |
+| `pi/grafana/` | The Grafana dashboard (`safety-dashboard.json`) and its data source and provisioning files |
 | `pi/hub.py` | The data hub. Logs every ESP32 and controller, sends trip limits, measures ACK and shutdown times |
 | `pi/safety-hub.service` | systemd unit template for the hub (starts on boot, restarts on crash) |
 | `pi/mosquitto/safety.conf` | Broker settings: TLS only on port 8883, login required |
@@ -103,7 +105,6 @@ ESP32 DevKit V1 with the IoT@UCI kit. Pin numbers come from `include/iot_pins.h`
 | Passive buzzer | GPIO 27 | Alarm while tripped |
 | Button 1 | GPIO 32 | **ACK** (reset a trip) |
 | Button 2 | GPIO 33 | Manual **E-stop** |
-| Servo | GPIO 13 | Lockout arm: 90° run, 0° locked out |
 | SSD1306 SPI OLED | CS 5, DC 16, RST 17 | Status screen |
 
 ## MQTT topics
@@ -169,22 +170,31 @@ and shows as lost. On a Mac, `caffeinate -i python3 safety_controller.py` keeps 
 
 **LEDs**
 
+Only one LED is on at a time: the most important state, from the top of this table down.
+
 | LED | Meaning |
 |---|---|
-| Red flashing | Tripped: equipment locked out |
-| Green steady | Normal. While tripped: conditions are safe, press ACK |
+| Red flashing | Tripped: equipment locked out, not safe to reset yet |
+| Red steady | Tripped, but conditions are safe now: press ACK |
 | Yellow steady | Early warning: a reading is near its limit |
 | Yellow slow blink | No controller has checked in, one stopped checking in without saying it shut down, or the broker is unreachable |
+| Green steady | Normal |
 
 **Buttons:** button 1 = **ACK**, button 2 = **E-stop**. If ACK is pressed while it's not yet safe, the OLED shows
 `NOT SAFE` and the reason.
 
-**OLED:** device and state; trip cause with value/limit; tilt, vibration and impact against their limits; what to do
+**OLED:** device and state; trip cause with value/limit (`>> VIB 0.62/0.50`), or during a warning the reading closest to its limit (`!! TILT 18.20/25.00`); tilt, vibration and impact against their limits; what to do
 next; Wi-Fi, MQTT and controllers (`Ctl:2/3` = 2 of 3 checking in; after a trip, `Off:2/3` = 2 of 3 confirmed shut
 down); temperature and trip count.
 
 **Serial console** (115200 baud): `HELP`, `STATUS`, `LIMITS`, `CAL` (take the current orientation as upright),
-`TRIP` (manual trip), `READ ACCEL`, `READ TEMP`. Opening the serial port can reset the board, which restarts it
+`TRIP` (manual trip), `READ ACCEL`, `READ TEMP`.
+
+**Moving to another network without reflashing** (e.g. a phone hotspot): in the serial console, type
+`SET WIFI <name>`, `SET PASS <password>` and `SET BROKER <Pi's IP>`. They're saved in the ESP32's flash and it
+reconnects straight away. `NET` shows what's in use (the password is never printed), and `FORGET` goes back to
+`include/secrets.h`. If Wi-Fi won't connect, the console prints the reason: 201 means the network wasn't found
+(names are case-sensitive, and it must be 2.4 GHz), and 15/202/204 usually mean a wrong password. Opening the serial port can reset the board, which restarts it
 tripped. To avoid that, run `pio device monitor --rts 0 --dtr 0`.
 
 **Controller exit codes:** `0` stopped with Ctrl-C, `1` setup problem, `3` safety shutdown.
@@ -218,16 +228,22 @@ The keys and ranges are defined twice, in `src/settings.h` (`LIMIT_FIELDS`) and 
 | Controller log and job checkpoint | `safety_data/` next to `safety_controller.py` |
 | Every MQTT message | on the Pi: `mosquitto_sub -h localhost -p 8883 --cafile /etc/mosquitto/certs/ca.crt -u hub -P '<MQTT_PASSWORD from /etc/safety-hub.env>' -t 'iot/#' -t 'ctrl/#' -v` |
 
-**Optional InfluxDB / Grafana.** To also store the readings for graphs, set `INFLUX_URL`, `INFLUX_ORG`,
-`INFLUX_BUCKET` and `INFLUX_TOKEN` (InfluxDB 2.x) in `/etc/safety-hub.env`, then run
-`sudo systemctl restart safety-hub`. The hub writes three measurements: `heartbeat` (readings and state per ESP32),
-`event` (trips, ACKs, shutdowns), and `controller` (each computer's state).
+**Grafana dashboard.** Run `pi/setup_dashboard.sh` on the Pi once (after `setup.sh`). It installs InfluxDB 2 and
+Grafana, turns on the hub's InfluxDB logging, and loads the dashboard. Then open `http://<pi>:3000` (user `admin`, password
+in `/etc/grafana/safety-admin-password` on the Pi) and go to Dashboards → Safety Interlock. It shows the ESP32's state,
+trips, average time to ACK, how fast computers confirm a shutdown, heartbeat losses, tilt, vibration and impact against
+their limits, state timelines for the ESP32 and each computer, trips by cause, recent events, and Wi-Fi signal,
+temperature and safety-loop timing. The hub writes three measurements: `heartbeat` (readings and state per ESP32),
+`event` (trips, ACKs, shutdowns) and `controller` (each computer's state). Data is kept for 30 days.
+
+![The Grafana dashboard during a test trip](pi/grafana/screenshot-test.png)
 
 ## Security
 
 - **Encrypted only.** The broker listens on TLS port 8883 and nowhere else. Its certificate comes from a private CA
-  made by `setup.sh`. The ESP32 checks it under the name `safety-broker`; controllers check it against the Pi's IP or
-  `<hostname>.local`.
+  made by `setup.sh`. The ESP32 and the controllers check it under the name `safety-broker` (`MQTT_TLS_NAME` in
+  `controller.env`), so they can connect to whatever IP the Pi has. Without `MQTT_TLS_NAME`, a controller checks it
+  against `MQTT_HOST`, which then has to be the Pi's IP at setup time or `<hostname>.local`.
 - **A login per device.** Anonymous access is off. The ACL (`pi/mosquitto/acl`) lets each login publish only under its
   own name, so nothing can pose as another ESP32 or controller. Only the hub can change limits, and nothing can reset a
   trip remotely.
@@ -240,7 +256,9 @@ The keys and ranges are defined twice, in `src/settings.h` (`LIMIT_FIELDS`) and 
 | Symptom | Likely cause |
 |---|---|
 | Controller: `MQTT_PASSWORD is not set` | `controller.env` isn't next to `safety_controller.py`, or was renamed in transit (e.g. to `controller.env.txt` on Windows) |
-| Controller prints its first line, then nothing but a summary each minute | It can't reach the Pi: different network, or the Pi's IP changed. Try `MQTT_HOST=<pi-hostname>.local` in `controller.env` |
+| Controller prints its first line, then nothing but a summary each minute | It can't reach the Pi: different network, or the Pi's IP changed. Put the Pi's current IP in `MQTT_HOST` in `controller.env`, with `MQTT_TLS_NAME=safety-broker` |
+| Controller: `certificate verify failed: IP address mismatch` or `Hostname mismatch` | `MQTT_HOST` isn't a name in the broker's certificate. Add `MQTT_TLS_NAME=safety-broker` to `controller.env` |
+| `<pi>.local` reaches the wrong machine | Another device on the network has the same name, so the Pi renamed itself (e.g. `KL23-2.local`). Use the Pi's IP with `MQTT_TLS_NAME` |
 | Controller: `MQTT connect refused` | Wrong password, or the login was removed |
 | ESP32: `TLS failed` | `MQTT_CA_CERT` in `secrets.h` doesn't match the Pi's CA, or the wrong port |
 | ESP32: `failed (rc=4)` or `rc=5` | `DEVICE_ID` / `MQTT_PASSWORD` in `secrets.h` don't match a login made by `setup.sh` |

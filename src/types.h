@@ -79,6 +79,8 @@ struct Snapshot {
   Cause       cause       = Cause::BOOT;
   float       tripValue   = NAN, tripLimit = NAN;
   uint32_t    tripAtMs    = 0;
+  Cause       warnCause   = Cause::NONE;     // WARNING: the reading closest to its limit
+  float       warnValue   = NAN, warnLimit = NAN;
   bool        ready       = false;  // conditions normal long enough for ACK to reset
   const char* notReadyWhy = "SETTLING";
   uint32_t    rejectAtMs  = 0;      // last refused ACK press

@@ -19,6 +19,7 @@
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "network.h"
 #include "config.h"
 #include "types.h"
@@ -46,6 +47,120 @@ static const char* TOPIC_CTRL_STATUSES   = "ctrl/+/status";
 
 static uint32_t hbSeq = 0;
 static uint32_t droppedEvents = 0;
+
+// MQTT reconnects back off: 1 s, 2 s, 4 s ... up to 30 s, plus up to 0.5 s of
+// random jitter, so many devices don't all retry at the same moment.
+static uint32_t mqttBackoffMs = MQTT_BACKOFF_MIN_MS, mqttLastTryMs = 0;
+static bool mqttTried = false;
+
+// ========================== WI-FI AND BROKER SETTINGS ========================
+// secrets.h gives the defaults. The console's SET command overrides them in
+// flash (Preferences namespace "net"), so moving to another network, such as
+// a phone hotspot, doesn't need a reflash. FORGET goes back to secrets.h.
+static Preferences netPrefs;
+static NetSettings net;            // what's in use now
+static bool netFromFlash = false;
+
+static void loadNetSettings() {
+  strlcpy(net.ssid, WIFI_SSID, sizeof net.ssid);
+  strlcpy(net.pass, WIFI_PASSWORD, sizeof net.pass);
+  strlcpy(net.broker, MQTT_BROKER, sizeof net.broker);
+  netFromFlash = false;
+  if (netPrefs.begin("net", true)) {          // false if nothing was ever saved
+    if (netPrefs.isKey("ssid")) {
+      netPrefs.getString("ssid", net.ssid, sizeof net.ssid);
+      netPrefs.getString("pass", net.pass, sizeof net.pass);
+      netPrefs.getString("broker", net.broker, sizeof net.broker);
+      netFromFlash = true;
+    }
+    netPrefs.end();
+  }
+}
+
+static void restartWifi() {
+  WiFi.disconnect();
+  WiFi.begin(net.ssid, net.pass);
+}
+
+// Planned disconnect: say OFFLINE ourselves (the broker only sends the last
+// will when a client vanishes), then reconnect straight away.
+static void restartMqtt() {
+  if (mqttClient.connected()) {
+    mqttClient.publish(topicStatus, "OFFLINE", true);
+    mqttClient.disconnect();
+  }
+  espClient.stop();
+  mqttTried = false;
+  mqttBackoffMs = MQTT_BACKOFF_MIN_MS;
+}
+
+NetSettings netSettings(bool* fromFlash) {
+  if (fromFlash) *fromFlash = netFromFlash;
+  return net;
+}
+
+const char* netSet(const char* what, const char* value) {
+  NetSettings n = net;
+  const size_t len = strlen(value);
+  if (strcmp(what, "WIFI") == 0) {
+    if (len < 1 || len > 32) return "the Wi-Fi name must be 1 to 32 characters";
+    strlcpy(n.ssid, value, sizeof n.ssid);
+  } else if (strcmp(what, "PASS") == 0) {
+    if (len != 0 && (len < 8 || len > 63)) return "a Wi-Fi password is 8 to 63 characters (leave it empty for an open network)";
+    strlcpy(n.pass, value, sizeof n.pass);
+  } else if (strcmp(what, "BROKER") == 0) {
+    if (len < 1 || len >= sizeof n.broker) return "the broker address must be 1 to 63 characters";
+    strlcpy(n.broker, value, sizeof n.broker);
+  } else {
+    return "use SET WIFI <name>, SET PASS <password> or SET BROKER <Pi's IP>";
+  }
+  if (!netPrefs.begin("net", false)) return "can't open flash";
+  netPrefs.putString("ssid", n.ssid);
+  netPrefs.putString("pass", n.pass);
+  netPrefs.putString("broker", n.broker);
+  netPrefs.end();
+  const bool wifiChanged = strcmp(n.ssid, net.ssid) != 0 || strcmp(n.pass, net.pass) != 0;
+  net = n;
+  netFromFlash = true;
+  restartMqtt();
+  if (wifiChanged) restartWifi();
+  return nullptr;
+}
+
+void netForget() {
+  if (netPrefs.begin("net", false)) {
+    netPrefs.clear();
+    netPrefs.end();
+  }
+  loadNetSettings();
+  restartMqtt();
+  restartWifi();
+}
+
+// Why Wi-Fi dropped or couldn't connect, with a hint. Runs on the Wi-Fi event
+// task; prints when the reason changes, or at most every 30 s.
+static void printWifiReason(uint8_t reason) {
+  static uint8_t last = 0;
+  static uint32_t lastMs = 0;
+  const uint32_t now = millis();
+  if (reason == last && now - lastMs < 30000) return;
+  last = reason;
+  lastMs = now;
+  const char* hint = "";
+  switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND:
+      hint = ": network not found (the name is case-sensitive, and it must be 2.4 GHz)"; break;
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_AUTH_EXPIRE:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+      hint = ": probably a wrong Wi-Fi password"; break;
+    case WIFI_REASON_ASSOC_LEAVE:
+      hint = ": disconnected on purpose"; break;
+    default: break;
+  }
+  Serial.printf("[WIFI] disconnected, reason %u%s\n", reason, hint);
+}
 
 // =============================== OUTGOING ====================================
 // Round to 1, 2 or 3 decimals, to keep the JSON messages short
@@ -221,16 +336,18 @@ static void wifiService() {
   }
   if (now - lostAtMs >= WIFI_RETRY_MS) {   // auto-reconnect hasn't worked: start over
     lostAtMs = now;
-    WiFi.disconnect();
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    restartWifi();
   }
 }
 
+// After a failed attempt: double the wait (up to the maximum) and add jitter.
+static void mqttBackOff() {
+  mqttBackoffMs = min<uint32_t>(mqttBackoffMs * 2, MQTT_BACKOFF_MAX_MS) + esp_random() % 500;
+}
+
 // Keep MQTT up: handle incoming messages and send queued events while
-// connected; otherwise try to reconnect every MQTT_RETRY_MS.
+// connected; otherwise reconnect, backing off after each failure.
 static void mqttService() {
-  static uint32_t lastTryMs = 0;
-  static bool tried = false;
   if (WiFi.status() != WL_CONNECTED) return;
   if (mqttClient.connected()) {
     mqttClient.loop();
@@ -238,14 +355,15 @@ static void mqttService() {
     return;
   }
   const uint32_t now = millis();
-  if (tried && now - lastTryMs < MQTT_RETRY_MS) return;
-  tried = true;
-  lastTryMs = now;
+  if (mqttTried && now - mqttLastTryMs < mqttBackoffMs) return;
+  mqttTried = true;
+  mqttLastTryMs = now;
 
-  Serial.printf("[MQTT] connecting to %s:%u as %s ... ", MQTT_BROKER, (unsigned)MQTT_PORT, deviceId);
+  Serial.printf("[MQTT] connecting to %s:%u as %s ... ", net.broker, (unsigned)MQTT_PORT, deviceId);
   IPAddress brokerIp;
-  if (!brokerIp.fromString(MQTT_BROKER) && WiFi.hostByName(MQTT_BROKER, brokerIp) != 1) {
-    Serial.println("can't resolve MQTT_BROKER");
+  if (!brokerIp.fromString(net.broker) && WiFi.hostByName(net.broker, brokerIp) != 1) {
+    Serial.println("can't resolve the broker address (set it with SET BROKER <Pi's IP>)");
+    mqttBackOff();
     return;
   }
   // 1) TLS: connect to the Pi's IP and verify its certificate (our CA, name
@@ -255,6 +373,7 @@ static void mqttService() {
     espClient.lastError(err, sizeof err);
     Serial.printf("TLS failed (%s). Check MQTT_CA_CERT / MQTT_PORT 8883.\n", err);
     espClient.stop();
+    mqttBackOff();
     return;
   }
   // 2) MQTT over that connection. PubSubClient sees the socket is already open
@@ -262,6 +381,7 @@ static void mqttService() {
   //    Last will: if we vanish, the broker publishes OFFLINE for us.
   if (mqttClient.connect(deviceId, deviceId, MQTT_PASSWORD, topicStatus, 1, true, "OFFLINE")) {
     Serial.println("ok");
+    mqttBackoffMs = MQTT_BACKOFF_MIN_MS;
     mqttClient.publish(topicStatus, "ONLINE", true);
     mqttClient.subscribe(topicConfig, 1);
     mqttClient.subscribe(TOPIC_CTRL_HEARTBEATS, 0);
@@ -270,10 +390,11 @@ static void mqttService() {
     flushOutbox();
   } else {
     const int rc = mqttClient.state();
-    Serial.printf("failed (rc=%d%s), retry in %lu s\n", rc,
+    mqttBackOff();
+    Serial.printf("failed (rc=%d%s), retry in %.1f s\n", rc,
                   (rc == MQTT_CONNECT_BAD_CREDENTIALS || rc == MQTT_CONNECT_UNAUTHORIZED)
                       ? ": check DEVICE_ID / MQTT_PASSWORD in secrets.h" : "",
-                  (unsigned long)(MQTT_RETRY_MS / 1000));
+                  mqttBackoffMs / 1000.0);
     espClient.stop();
   }
 }
@@ -290,15 +411,20 @@ static void buildTopics() {
 // Start Wi-Fi and set up the MQTT client. Waits for neither.
 void networkBegin() {
   buildTopics();
+  loadNetSettings();
+  Serial.printf("[WIFI] network \"%s\", broker %s (%s)\n", net.ssid, net.broker,
+                netFromFlash ? "saved with SET" : "from secrets.h");
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);             // lower latency for trip messages
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) { printWifiReason(info.wifi_sta_disconnected.reason); },
+               ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.begin(net.ssid, net.pass);
   // Keep every blocking step of a (re)connect short, so the worst case
   // (3 + 5 + 3 s) stays well under the watchdog. The defaults are 30 s and 120 s.
   espClient.setTimeout(TLS_CONNECT_TIMEOUT_S);
   espClient.setHandshakeTimeout(TLS_HANDSHAKE_TIMEOUT_S);
-  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);   // unused: mqttService() opens the TLS socket itself
+  mqttClient.setServer(net.broker, MQTT_PORT);    // unused: mqttService() opens the TLS socket itself
   mqttClient.setCallback(mqttCallback);
   mqttClient.setBufferSize(768);
   mqttClient.setKeepAlive(5);       // broker notices we're gone (and sends OFFLINE) within ~8 s

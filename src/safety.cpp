@@ -6,7 +6,7 @@
 //    detectStep  compare with the limits; trip, warn, and decide whether
 //                conditions are normal long enough for ACK to reset
 //    buttonStep  ACK and E-stop buttons, plus CAL / TRIP from the console
-//    outputStep  LEDs, servo, buzzer
+//    outputStep  LEDs, buzzer
 //    then share a Snapshot of the results with loop() (shared.h).
 //  All variables in this file belong to the safety task. Nothing else
 //  touches them after setup().
@@ -23,17 +23,8 @@
 #include "mpu6050.h"
 #include "oled.h"
 
-// ============================ SERVO AND BUZZER ===============================
-constexpr int SERVO_CH = 2, SERVO_HZ = 50, SERVO_RES_BITS = 16;  // LEDC timer 1
-constexpr int SERVO_MIN_US = 600, SERVO_MAX_US = 2400;
-constexpr int BUZZER_CH = 4;                                     // LEDC timer 2 (separate from the servo)
-
-// Servo: a pulse width in microseconds as a 16-bit duty value at 50 Hz (20 ms
-// period), and an angle mapped onto SERVO_MIN_US..SERVO_MAX_US.
-static uint32_t usToDuty(int us) { return (uint32_t)us * 65536 / 20000; }
-static void servoWriteDeg(int deg) {
-  ledcWrite(SERVO_CH, usToDuty(map(deg, 0, 180, SERVO_MIN_US, SERVO_MAX_US)));
-}
+// ================================== BUZZER ===================================
+constexpr int BUZZER_CH = 4;                                     // LEDC channel for the buzzer tone
 
 // ============================ SAFETY TASK STATE ==============================
 // Optional BMP280: enclosure temperature and pressure, for the heartbeat.
@@ -74,6 +65,10 @@ static uint32_t normalSinceMs = 0;
 static const char* notReadyWhy = "SETTLING";
 static uint32_t warnLastMs = 0, lastWarnEventMs = 0;
 static bool     warnEverSent = false;
+// What the current warning is about: the reading that came closest to its
+// limit (highest value / limit) since the warning started. NONE when not warning.
+static Cause    warnCause = Cause::NONE;
+static float    warnValue = NAN, warnLimit = NAN, warnRatio = 0;
 
 // Running sums for the current 1-s vibration window (per axis: sum and sum of squares)
 static double   vsx = 0, vsy = 0, vsz = 0, vsxx = 0, vsyy = 0, vszz = 0;
@@ -89,9 +84,8 @@ static uint32_t maxCycleUs = 0;
 struct Button { uint8_t pin; uint8_t count; bool down; };
 static Button btnAck{BTN_ACK, 0, false}, btnEstop{BTN_ESTOP, 0, false};
 
-// What the buzzer and servo were last set to, so they're only written on a change
+// What the buzzer was last set to, so it's only written on a change
 static uint16_t buzzerHz = 0;
-static int      servoDeg = -1;
 
 // ================================== STEPS ====================================
 // Debounced press detection: true once, on the press.
@@ -229,26 +223,35 @@ static void detectStep(uint32_t now, bool windowDone) {
       impactPeak = 0;
     }
 
-    // Early warning: any reading above warnFraction of its limit
-    const float k = L.warnFraction;
-    const char* metric = nullptr;
-    float value = 0, limit = 0;
-    if      (tiltDeg > k * L.tiltDeg) { metric = "TILT";      value = tiltDeg; limit = L.tiltDeg; }
-    else if (vibRms  > k * L.vibRmsG) { metric = "VIBRATION"; value = vibRms;  limit = L.vibRmsG; }
-    else if (dynG    > k * L.impactG) { metric = "IMPACT";    value = dynG;    limit = L.impactG; }
-    if (metric) {
+    // Early warning: any reading above warnFraction of its limit. If several
+    // are, the one closest to its limit (highest value / limit) is named.
+    Cause near = Cause::NONE;
+    float value = 0, limit = 0, ratio = L.warnFraction;
+    auto consider = [&](Cause c, float v, float lim) {
+      if (v > ratio * lim) { near = c; value = v; limit = lim; ratio = v / lim; }
+    };
+    consider(Cause::TILT,      tiltDeg, L.tiltDeg);
+    consider(Cause::VIBRATION, vibRms,  L.vibRmsG);
+    consider(Cause::IMPACT,    dynG,    L.impactG);
+    if (near != Cause::NONE) {
       warnLastMs = now;
       if (sfState == State::NORMAL) {
         sfState = State::WARNING;
         if (!warnEverSent || now - lastWarnEventMs >= WARN_EVENT_GAP_MS) {
-          pushEvent(EvType::WARNING, Cause::NONE, value, limit, metric);
+          pushEvent(EvType::WARNING, Cause::NONE, value, limit, causeName(near));
           lastWarnEventMs = now;
           warnEverSent = true;
         }
       }
+      // Keep the closest call of this warning, so a 10-ms impact spike stays
+      // on the OLED for the whole WARN_HOLD_MS.
+      if (sfState == State::WARNING && ratio > warnRatio) {
+        warnCause = near; warnValue = value; warnLimit = limit; warnRatio = ratio;
+      }
     }
   }
   if (sfState == State::WARNING && now - warnLastMs >= WARN_HOLD_MS) sfState = State::NORMAL;
+  if (sfState != State::WARNING) { warnCause = Cause::NONE; warnValue = warnLimit = NAN; warnRatio = 0; }
 
   // Is it safe to reset? Everything normal, continuously, for ACK_STABLE_MS.
   const char* why = nullptr;
@@ -294,19 +297,26 @@ static void buttonStep(uint32_t now) {
   }
 }
 
-// LEDs, lockout servo and buzzer follow the state (LED meanings: see main.cpp).
+// LEDs and buzzer follow the state (LED meanings: see main.cpp).
 static void outputStep(uint32_t now) {
   const bool tripped = sfState == State::TRIPPED;
   const bool ready   = (now - normalSinceMs >= ACK_STABLE_MS) && sensorOk && filterInit;
   const bool fast    = (now / 250) % 2 == 0;   // 2 Hz
   const bool slow    = (now / 500) % 2 == 0;   // 1 Hz
 
-  digitalWrite(LED_RED,    tripped && fast ? HIGH : LOW);
-  digitalWrite(LED_GREEN,  (!tripped || ready) ? HIGH : LOW);
-  digitalWrite(LED_YELLOW, (sfState == State::WARNING || (!ctrlLinkOk && slow)) ? HIGH : LOW);
-
-  const int wantDeg = tripped ? SERVO_LOCKOUT_DEG : SERVO_RUN_DEG;
-  if (wantDeg != servoDeg) { servoWriteDeg(wantDeg); servoDeg = wantDeg; }
+  // Only one LED at a time, most important first:
+  //   tripped          red: flashing, or steady once it's safe to press ACK
+  //   warning          yellow steady
+  //   controller lost  yellow slow blink
+  //   normal           green
+  bool red = false, yellow = false, green = false;
+  if (tripped)                         red = ready || fast;
+  else if (sfState == State::WARNING)  yellow = true;
+  else if (!ctrlLinkOk)                yellow = slow;
+  else                                 green = true;
+  digitalWrite(LED_RED,    red    ? HIGH : LOW);
+  digitalWrite(LED_YELLOW, yellow ? HIGH : LOW);
+  digitalWrite(LED_GREEN,  green  ? HIGH : LOW);
 
   // Beep while tripped by a real hazard. A reboot trips silently (red LED only),
   // so a reboot during an unattended run doesn't beep until someone arrives.
@@ -323,6 +333,9 @@ static void publishSnapshot(uint32_t now) {
   s.tripValue   = sfTripValue;
   s.tripLimit   = sfTripLimit;
   s.tripAtMs    = sfTripAtMs;
+  s.warnCause   = warnCause;
+  s.warnValue   = warnValue;
+  s.warnLimit   = warnLimit;
   s.ready       = ready;
   s.notReadyWhy = ready ? "" : notReadyWhy;
   s.rejectAtMs  = sfRejectAtMs;
@@ -379,15 +392,11 @@ void safetyTask(void*) {
 }
 
 // ================================ BOOT SETUP =================================
-// Outputs straight into lockout: red LED on, servo to the lockout position,
-// buzzer silent. Buttons use the internal pull-ups (pressed = LOW).
+// Outputs straight into the tripped state: red LED on, buzzer silent.
+// Buttons use the internal pull-ups (pressed = LOW).
 void safetyBeginOutputs() {
   for (uint8_t p : {LED_RED, LED_YELLOW, LED_GREEN}) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
   digitalWrite(LED_RED, HIGH);
-  ledcSetup(SERVO_CH, SERVO_HZ, SERVO_RES_BITS);
-  ledcAttachPin(IoTPins::SERVO_PWM, SERVO_CH);
-  servoWriteDeg(SERVO_LOCKOUT_DEG);
-  servoDeg = SERVO_LOCKOUT_DEG;
   ledcSetup(BUZZER_CH, 2000, 10);
   ledcAttachPin(IoTPins::BUZZER, BUZZER_CH);
   ledcWrite(BUZZER_CH, 0);

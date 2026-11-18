@@ -1,12 +1,12 @@
 #pragma once
 // =============================================================================
-//  The safety task: sensor, trip detection, buttons, LEDs, buzzer, servo.
+//  The safety task: sensor, trip detection, buttons, LEDs, buzzer.
 //  Runs every 5 ms at high priority and never touches the network, so losing
 //  Wi-Fi or the Pi never disables protection.
 // =============================================================================
 
-// setup(), first thing: LEDs, servo, buzzer and buttons, straight into the
-// locked-out state.
+// setup(), first thing: LEDs, buzzer and buttons, straight into the
+// tripped state.
 void safetyBeginOutputs();
 
 // setup(), after I2C, the OLED and settingsBegin(): BMP280, MPU-6050, boot

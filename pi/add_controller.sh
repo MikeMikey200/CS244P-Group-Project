@@ -19,6 +19,7 @@ set -euo pipefail
 PASSWD=/etc/mosquitto/passwd
 CTRL_LIST=/etc/mosquitto/controllers
 CA=/etc/mosquitto/certs/ca.crt
+TLS_NAME=safety-broker   # the broker certificate's name, as in setup.sh
 
 [ "$(id -u)" -ne 0 ] || { echo "Run as your normal user; the script calls sudo itself."; exit 1; }
 [ $# -eq 2 ] || { echo "usage: $0 <name> <esp32-id>[,<esp32-id>...]   e.g. $0 laptop esp32-01"; exit 1; }
@@ -50,8 +51,10 @@ cp "$CA" "$out/ca.crt"
   cat > "$out/controller.env" <<EOF
 # Settings for safety_controller.py on '$name'. Holds its MQTT password:
 # don't commit or share this file.
-# If the Pi gets a new IP address, MQTT_HOST=$(hostname).local also works.
+# MQTT_HOST is the Pi's IP. When it changes (another network, a phone hotspot),
+# update it here; the certificate is checked under MQTT_TLS_NAME, so any IP works.
 MQTT_HOST=$(hostname -I | awk '{print $1}')
+MQTT_TLS_NAME=$TLS_NAME
 MQTT_PORT=8883
 MQTT_USER=$name
 MQTT_PASSWORD=$pw

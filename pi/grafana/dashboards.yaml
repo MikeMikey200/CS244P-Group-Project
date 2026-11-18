@@ -1,0 +1,10 @@
+# Installed to /etc/grafana/provisioning/dashboards/safety.yaml by setup_dashboard.sh.
+# Grafana loads safety-dashboard.json from the folder below at start-up.
+apiVersion: 1
+providers:
+  - name: safety
+    folder: Safety Interlock
+    type: file
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards/safety

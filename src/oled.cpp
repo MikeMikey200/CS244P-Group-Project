@@ -2,7 +2,8 @@
 //  The status screen (see oled.h), redrawn 5 times a second by loop().
 //  128x64 pixels = 8 lines of 21 characters:
 //    1  device id and state             5  impact peak / limit
-//    2  trip cause, value / limit       6  what to do next (ACK, wait, ...)
+//    2  trip or warning cause,          6  what to do next (ACK, wait, ...)
+//       value / limit (">>" / "!!")
 //    3  tilt / limit                    7  Wi-Fi, MQTT, controllers
 //    4  vibration / limit               8  temperature, trip count
 // =============================================================================
@@ -57,6 +58,9 @@ void oledDraw() {
   if (s.state == State::TRIPPED) {
     if (isnan(s.tripValue) || isnan(s.tripLimit)) snprintf(ln, sizeof ln, ">> %s", causeShort(s.cause));
     else snprintf(ln, sizeof ln, ">> %s %.2f/%.2f", causeShort(s.cause), s.tripValue, s.tripLimit);
+    d.println(ln);
+  } else if (s.state == State::WARNING && s.warnCause != Cause::NONE) {
+    snprintf(ln, sizeof ln, "!! %s %.2f/%.2f", causeShort(s.warnCause), s.warnValue, s.warnLimit);
     d.println(ln);
   } else {
     d.println();

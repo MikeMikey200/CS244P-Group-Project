@@ -27,6 +27,11 @@ void consolePrintHelp() {
   Serial.println("  TRIP                 manual trip (same as the E-stop button)");
   Serial.println("  READ ACCEL           accelerometer x y z in g");
   Serial.println("  READ TEMP            BMP280 temperature (C) and pressure (hPa)");
+  Serial.println("  NET                  Wi-Fi network and broker in use");
+  Serial.println("  SET WIFI <name>      Wi-Fi network to join (case-sensitive, saved in flash)");
+  Serial.println("  SET PASS <password>  its password");
+  Serial.println("  SET BROKER <ip>      the Pi's IP address");
+  Serial.println("  FORGET               go back to the Wi-Fi and broker in secrets.h");
   Serial.println("Reset a trip with the ACK button on the device (button 1).");
 }
 
@@ -72,6 +77,29 @@ static void printStatus() {
   Serial.println();
 }
 
+// NET: the network settings in use. The password is never printed.
+static void printNet() {
+  bool saved = false;
+  const NetSettings s = netSettings(&saved);
+  Serial.printf("Wi-Fi \"%s\", password %s (%u characters), broker %s  [%s]\n", s.ssid,
+                s.pass[0] ? "********" : "(none)", (unsigned)strlen(s.pass), s.broker,
+                saved ? "saved with SET" : "from secrets.h");
+}
+
+// SET WIFI <name> / SET PASS <password> / SET BROKER <address>. Everything
+// after the second word is the value, spaces and case included.
+static void setNetwork(const String& raw) {
+  int i = 3;
+  while (i < (int)raw.length() && raw[i] == ' ') i++;
+  const int j = raw.indexOf(' ', i);
+  String key = j < 0 ? raw.substring(i) : raw.substring(i, j);
+  key.toUpperCase();
+  const String value = j < 0 ? String("") : raw.substring(j + 1);
+  if (const char* err = netSet(key.c_str(), value.c_str())) { error(err); return; }
+  reply(key == "PASS" ? String("OK Wi-Fi password saved, reconnecting")
+                      : "OK " + key + " = " + value + " saved, reconnecting");
+}
+
 // Split a line into up to maxTok words separated by spaces. Returns the word count.
 static int tokenize(const String& line, String tok[], int maxTok) {
   int n = 0; int i = 0; const int L = line.length();
@@ -90,8 +118,10 @@ static int tokenize(const String& line, String tok[], int maxTok) {
 // up within 5 ms.
 static void handleCommand(String line) {
   line.trim();
-  line.toUpperCase();
   if (line.length() == 0) return;
+  const String raw = line;           // SET needs the original case
+  line.toUpperCase();
+  if (line.startsWith("SET ")) { setNetwork(raw); return; }
 
   String t[3];
   const int n = tokenize(line, t, 3);
@@ -100,6 +130,12 @@ static void handleCommand(String line) {
   if (t[0] == "HELP"   && n == 1) { consolePrintHelp(); return; }
   if (t[0] == "STATUS" && n == 1) { printStatus();      return; }
   if (t[0] == "LIMITS" && n == 1) { printLimits();      return; }
+  if (t[0] == "NET"    && n == 1) { printNet();         return; }
+  if (t[0] == "FORGET" && n == 1) {
+    netForget();
+    reply("OK back to the Wi-Fi and broker in secrets.h, reconnecting");
+    return;
+  }
 
   if (t[0] == "CAL" && n == 1) {
     reqCalibrate = true;
@@ -139,7 +175,7 @@ void consolePoll() {
     char c = (char)Serial.read();
     if (c == '\r') continue;
     if (c == '\n') { handleCommand(buf); buf = ""; continue; }
-    if (buf.length() >= 60) { error("line too long (max 60 characters)"); buf = ""; continue; }
+    if (buf.length() >= 100) { error("line too long (max 100 characters)"); buf = ""; continue; }
     buf += c;
   }
 }

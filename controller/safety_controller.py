@@ -43,6 +43,7 @@ import logging.handlers
 import os
 import re
 import signal
+import ssl
 import sys
 import threading
 import time
@@ -75,6 +76,7 @@ class Settings:
     """Everything read from controller.env (see load_settings)."""
     host: str
     port: int
+    tls_name: str       # name the broker's certificate must carry; empty = the same as host
     name: str           # this machine's controller name; also its MQTT username
     password: str
     ca_file: Path
@@ -100,7 +102,7 @@ def load_settings(config: Path | None, devices_arg: str | None) -> Settings:
     """controller.env first, then environment variables, then --devices."""
     base = config.parent if config else HERE
     values = read_env_file(config) if config else {}
-    for key in ("MQTT_HOST", "MQTT_PORT", "MQTT_USER", "MQTT_PASSWORD", "MQTT_CA_FILE",
+    for key in ("MQTT_HOST", "MQTT_PORT", "MQTT_TLS_NAME", "MQTT_USER", "MQTT_PASSWORD", "MQTT_CA_FILE",
                 "PROTECTED_DEVICES", "DATA_DIR"):
         if key in os.environ:
             values[key] = os.environ[key]
@@ -115,6 +117,7 @@ def load_settings(config: Path | None, devices_arg: str | None) -> Settings:
     return Settings(
         host=values.get("MQTT_HOST", "localhost"),
         port=int(values.get("MQTT_PORT", "8883")),
+        tls_name=values.get("MQTT_TLS_NAME", ""),
         name=values.get("MQTT_USER", ""),
         password=values.get("MQTT_PASSWORD", ""),
         ca_file=path(values["MQTT_CA_FILE"]) if values.get("MQTT_CA_FILE") else ca_default,
@@ -257,6 +260,29 @@ def make_mqtt_client(client_id: str) -> mqtt.Client:
         return mqtt.Client(client_id=client_id)                                     # paho-mqtt 1.x
 
 
+class _FixedNameContext(ssl.SSLContext):
+    """A TLS context that checks the broker's certificate against one fixed
+    name, whatever address paho connects to. That lets MQTT_HOST be a bare IP
+    that changes from network to network (e.g. a phone hotspot) while the
+    certificate is still fully verified, like the ESP32 does with
+    TLS_SERVER_NAME. paho always passes its connect host as server_hostname,
+    so it's replaced here."""
+    tls_name = ""   # empty: check the connect host, as usual
+
+    def wrap_socket(self, sock, *args, **kwargs):
+        if self.tls_name:
+            kwargs["server_hostname"] = self.tls_name
+        return super().wrap_socket(sock, *args, **kwargs)
+
+
+def make_tls_context(ca_file: Path, tls_name: str) -> ssl.SSLContext:
+    """Verify the broker with our CA, under tls_name (or the connect host if empty)."""
+    ctx = _FixedNameContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.tls_name = tls_name
+    ctx.load_verify_locations(cafile=str(ca_file))   # PROTOCOL_TLS_CLIENT: certificate and name required
+    return ctx
+
+
 def describe_trip(ev: dict) -> str:
     """Trip details for the log, e.g. 'TILT 31.2 (limit 25.0)'."""
     text = str(ev.get("cause", "?"))
@@ -289,7 +315,7 @@ class Controller:
         self.job = EquipmentJob(s.data_dir / "job_checkpoint.json", self._on_job_stopped)
 
         self.client = make_mqtt_client(f"ctrl-{s.name}")
-        self.client.tls_set(ca_certs=str(s.ca_file))   # verifies the broker's certificate and name
+        self.client.tls_set_context(make_tls_context(s.ca_file, s.tls_name))   # verifies the broker's certificate and name
         self.client.username_pw_set(s.name, s.password)
         # If this script dies or loses the network, the broker tells the ESP32s.
         self.client.will_set(self.topic_status, self._status("OFFLINE"), qos=1, retain=True)

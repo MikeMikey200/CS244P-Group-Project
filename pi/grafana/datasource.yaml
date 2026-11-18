@@ -1,0 +1,16 @@
+# Installed to /etc/grafana/provisioning/datasources/safety.yaml by setup_dashboard.sh,
+# which fills in the token (read-only, for the safety bucket).
+apiVersion: 1
+datasources:
+  - name: Safety InfluxDB
+    uid: influx-safety
+    type: influxdb
+    access: proxy
+    url: http://localhost:8086
+    isDefault: true
+    jsonData:
+      version: Flux
+      organization: safety
+      defaultBucket: safety
+    secureJsonData:
+      token: __GRAFANA_TOKEN__

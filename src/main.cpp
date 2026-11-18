@@ -9,8 +9,7 @@
 //        - vibration strength      (RMS acceleration over 1-second windows)
 //        - impacts                 (spikes of acceleration with gravity removed)
 //    * TRIPS when a limit is exceeded for its minimum duration:
-//        buzzer on, red LED flashing, servo to the lockout position, cause on
-//        the OLED, and a TRIP event (the shutdown command) sent over MQTT.
+//        buzzer on, red LED flashing, cause on the OLED, and a TRIP event (the shutdown command) sent over MQTT.
 //    * Any number of machines run controller/safety_controller.py and check
 //      in with this ESP32 every second. The TRIP reaches all of them at once;
 //      each one stops its job, reports SHUTDOWN back, and exits. The OLED and
@@ -22,16 +21,17 @@
 //      and every safety decision is made locally, so losing Wi-Fi or the Pi
 //      never disables protection.
 //
-//  What the LEDs mean:
-//    Red flashing         TRIPPED, equipment locked out
-//    Green steady         normal. While tripped: conditions are OK, press ACK
+//  What the LEDs mean (only one is on at a time, the most important):
+//    Red flashing         TRIPPED, equipment locked out, not safe to reset yet
+//    Red steady           TRIPPED, conditions are OK now: press ACK
 //    Yellow steady        early warning (a reading is near its limit)
 //    Yellow slow blink    no controller has checked in, or one stopped
 //                         checking in without saying it shut down
+//    Green steady         normal
 //
 //  Two FreeRTOS tasks:
 //    safetyTask (priority 3, every 5 ms): sensor, detection, buttons, LEDs,
-//                                         buzzer, servo. Never touches the network.
+//                                         buzzer. Never touches the network.
 //    loop()     (priority 1)            : Wi-Fi, MQTT, OLED, serial console, flash.
 //  They share data only through shared.h, so a slow or blocked network call
 //  can never delay a trip.
