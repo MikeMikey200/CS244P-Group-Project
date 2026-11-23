@@ -9,7 +9,7 @@
   "graphTooltip": 1,
   "refresh": "5s",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "time": {
     "from": "now-15m",
     "to": "now"
@@ -32,27 +32,26 @@
   "links": [],
   "panels": [
     {
-      "id": 1,
       "type": "row",
       "title": "Right now",
       "collapsed": false,
+      "panels": [],
       "gridPos": {
         "x": 0,
         "y": 0,
         "w": 24,
         "h": 1
       },
-      "panels": []
-    },
-    {
-      "id": 2,
-      "type": "stat",
-      "title": "ESP32 state",
-      "description": "From the last heartbeat in the past minute. No heartbeat for a minute shows as offline.",
+      "id": 1,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "stat",
+      "title": "ESP32 state",
+      "description": "Latest state. OFFLINE means no heartbeat for a minute.",
       "gridPos": {
         "x": 0,
         "y": 1,
@@ -61,17 +60,29 @@
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: -1m)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"state_code\")\n  |> last()",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: -1m)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"state_code\")\n  |> last()"
+          }
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "displayName": "${__field.labels.device}",
+          "noValue": "OFFLINE",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
           "mappings": [
             {
               "type": "value",
@@ -94,19 +105,7 @@
               }
             }
           ],
-          "noValue": "NO HEARTBEAT (offline)",
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          }
+          "displayName": "${__field.labels.device}"
         },
         "overrides": []
       },
@@ -123,17 +122,16 @@
           "values": false
         }
       },
-      "transformations": []
-    },
-    {
-      "id": 3,
-      "type": "stat",
-      "title": "Trips",
-      "description": "Hazard trips in the selected time range.",
+      "id": 2,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Trips",
+      "description": "Hazard trips in this time range.",
       "gridPos": {
         "x": 6,
         "y": 1,
@@ -142,12 +140,12 @@
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"TRIP\" and r._field == \"count\")\n  |> group()\n  |> sum()",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"TRIP\" and r._field == \"count\")\n  |> group()\n  |> sum()"
+          }
         }
       ],
       "fieldConfig": {
@@ -175,24 +173,26 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
+          "fields": "",
           "values": false
         }
       },
-      "transformations": []
-    },
-    {
-      "id": 4,
-      "type": "stat",
-      "title": "Average time to ACK",
-      "description": "From a hazard trip to the operator pressing ACK (reboots not counted).",
+      "id": 3,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Time to ACK",
+      "description": "Average time from a trip to someone pressing ACK.",
       "gridPos": {
         "x": 10,
         "y": 1,
@@ -201,43 +201,57 @@
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"ACK\" and r._field == \"ack_s\" and r.cause != \"BOOT\")\n  |> group()\n  |> mean()",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"ACK\" and r._field == \"ack_s\" and r.cause != \"BOOT\")\n  |> group()\n  |> mean()"
+          }
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "–",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
           "unit": "s",
-          "decimals": 1,
-          "noValue": "-"
+          "decimals": 1
         },
         "overrides": []
       },
       "options": {
-        "colorMode": "none",
+        "colorMode": "value",
         "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
+          "fields": "",
           "values": false
         }
       },
-      "transformations": []
-    },
-    {
-      "id": 5,
-      "type": "stat",
-      "title": "Shutdown confirmed after trip",
-      "description": "Average time from the ESP32's trip to each computer reporting SHUTDOWN.",
+      "id": 4,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Shutdown time",
+      "description": "Average time from a trip to each computer confirming it shut down.",
       "gridPos": {
         "x": 15,
         "y": 1,
@@ -246,43 +260,57 @@
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"CTRL_SHUTDOWN\" and r._field == \"confirm_ms\")\n  |> group()\n  |> mean()",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"CTRL_SHUTDOWN\" and r._field == \"confirm_ms\")\n  |> group()\n  |> mean()"
+          }
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "–",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
           "unit": "ms",
-          "decimals": 0,
-          "noValue": "-"
+          "decimals": 0
         },
         "overrides": []
       },
       "options": {
-        "colorMode": "none",
+        "colorMode": "value",
         "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
+          "fields": "",
           "values": false
         }
       },
-      "transformations": []
-    },
-    {
-      "id": 6,
-      "type": "stat",
-      "title": "Heartbeat losses",
-      "description": "Times the hub went over 3 s without an ESP32 heartbeat.",
+      "id": 5,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Missed heartbeats",
+      "description": "Times the hub heard nothing from the ESP32 for 3 s.",
       "gridPos": {
         "x": 20,
         "y": 1,
@@ -291,12 +319,12 @@
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"HEARTBEAT_LOST\" and r._field == \"count\")\n  |> group()\n  |> sum()",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"HEARTBEAT_LOST\" and r._field == \"count\")\n  |> group()\n  |> sum()"
+          }
         }
       ],
       "fieldConfig": {
@@ -324,65 +352,80 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
+          "fields": "",
           "values": false
         }
       },
-      "transformations": []
+      "id": 6,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influx-safety"
+      }
     },
     {
-      "id": 7,
       "type": "row",
       "title": "Readings",
       "collapsed": false,
+      "panels": [],
       "gridPos": {
         "x": 0,
         "y": 5,
         "w": 24,
         "h": 1
       },
-      "panels": []
-    },
-    {
-      "id": 8,
-      "type": "timeseries",
-      "title": "Tilt",
-      "description": "Tilt from upright. The dashed line is the trip limit.",
+      "id": 7,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Tilt",
+      "description": "Degrees from upright. Trips after 1 s above the red line; warns above the yellow line (70%).",
       "gridPos": {
         "x": 0,
         "y": 6,
-        "w": 12,
+        "w": 8,
         "h": 8
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"tilt_deg\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"tilt_deg\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)"
+          }
         },
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"tilt_limit\")\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)",
           "refId": "B",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"tilt_limit\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)"
+          }
+        },
+        {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"tilt_limit\")\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: r._value * 0.7}))",
+          "refId": "C",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influx-safety"
+          }
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "degree",
           "displayName": "${__field.labels.device}",
+          "min": 0,
           "custom": {
             "lineWidth": 2,
             "fillOpacity": 8,
@@ -398,6 +441,17 @@
             },
             "properties": [
               {
+                "id": "displayName",
+                "value": "trip"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              },
+              {
                 "id": "custom.lineStyle",
                 "value": {
                   "fill": "dash",
@@ -408,10 +462,40 @@
                 }
               },
               {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "warning"
+              },
+              {
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "red"
+                  "fixedColor": "yellow"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    2,
+                    6
+                  ]
                 }
               },
               {
@@ -421,10 +505,6 @@
               {
                 "id": "custom.fillOpacity",
                 "value": 0
-              },
-              {
-                "id": "displayName",
-                "value": "limit"
               }
             ]
           }
@@ -434,47 +514,200 @@
         "legend": {
           "displayMode": "list",
           "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
         }
       },
-      "transformations": []
+      "id": 8,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influx-safety"
+      }
     },
     {
+      "type": "timeseries",
+      "title": "Vibration",
+      "description": "Shaking, as RMS over each second. Trips after 3 seconds in a row above the red line; warns above the yellow line (70%).",
+      "gridPos": {
+        "x": 8,
+        "y": 6,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"vib_g\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)",
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influx-safety"
+          }
+        },
+        {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"vib_limit\")\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)",
+          "refId": "B",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influx-safety"
+          }
+        },
+        {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"vib_limit\")\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: r._value * 0.7}))",
+          "refId": "C",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influx-safety"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "g",
+          "displayName": "${__field.labels.device}",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": 30000
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "trip"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "warning"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    2,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
       "id": 9,
-      "type": "timeseries",
-      "title": "Vibration (1-second RMS)",
-      "description": "",
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Impact",
+      "description": "Biggest jolt since the last heartbeat, with gravity removed. Trips above the red line; warns above the yellow line (70%).",
       "gridPos": {
-        "x": 12,
+        "x": 16,
         "y": 6,
-        "w": 6,
+        "w": 8,
         "h": 8
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"peak_g\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"vib_g\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)"
+          }
         },
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"impact_limit\")\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)",
           "refId": "B",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"vib_limit\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)"
+          }
+        },
+        {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"impact_limit\")\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: r._value * 0.7}))",
+          "refId": "C",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influx-safety"
+          }
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "g",
           "displayName": "${__field.labels.device}",
+          "min": 0,
           "custom": {
             "lineWidth": 2,
             "fillOpacity": 8,
@@ -490,6 +723,17 @@
             },
             "properties": [
               {
+                "id": "displayName",
+                "value": "trip"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              },
+              {
                 "id": "custom.lineStyle",
                 "value": {
                   "fill": "dash",
@@ -500,10 +744,40 @@
                 }
               },
               {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "warning"
+              },
+              {
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "red"
+                  "fixedColor": "yellow"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    2,
+                    6
+                  ]
                 }
               },
               {
@@ -513,10 +787,6 @@
               {
                 "id": "custom.fillOpacity",
                 "value": 0
-              },
-              {
-                "id": "displayName",
-                "value": "limit"
               }
             ]
           }
@@ -526,143 +796,58 @@
         "legend": {
           "displayMode": "list",
           "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
         }
       },
-      "transformations": []
-    },
-    {
       "id": 10,
-      "type": "timeseries",
-      "title": "Impact peak",
-      "description": "Largest acceleration (gravity removed) since the previous heartbeat.",
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
-      "gridPos": {
-        "x": 18,
-        "y": 6,
-        "w": 6,
-        "h": 8
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "influxdb",
-            "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"peak_g\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)"
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "influxdb",
-            "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"impact_limit\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "g",
-          "displayName": "${__field.labels.device}",
-          "custom": {
-            "lineWidth": 2,
-            "fillOpacity": 8,
-            "showPoints": "never",
-            "spanNulls": 30000
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "B"
-            },
-            "properties": [
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    10,
-                    10
-                  ]
-                }
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
-                }
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 1
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "displayName",
-                "value": "limit"
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        }
-      },
-      "transformations": []
+      }
     },
     {
-      "id": 11,
       "type": "row",
-      "title": "States over time",
+      "title": "Timeline",
       "collapsed": false,
+      "panels": [],
       "gridPos": {
         "x": 0,
         "y": 14,
         "w": 24,
         "h": 1
       },
-      "panels": []
-    },
-    {
-      "id": 12,
-      "type": "state-timeline",
-      "title": "ESP32",
-      "description": "",
+      "id": 11,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "state-timeline",
+      "title": "ESP32 and computers",
+      "description": "Top line: the ESP32 (NORMAL, WARNING, TRIPPED, OFFLINE). Lines below: each computer (RUNNING, PAUSED while it can't hear the ESP32, SHUT DOWN by a trip, OFF when closed or disconnected). A trip shows as red on every line at the same moment.",
       "gridPos": {
         "x": 0,
         "y": 15,
-        "w": 12,
-        "h": 5
+        "w": 24,
+        "h": 6
       },
       "targets": [
         {
+          "query": "esp = from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"state_code\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false, timeSrc: \"_start\")\n  |> group()\n  |> map(fn: (r) => ({_time: r._time, name: \"ESP32 \" + r.device, _value: if r._value == 2 then \"TRIPPED\" else if r._value == 1 then \"WARNING\" else \"NORMAL\"}))\nespOff = from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r._field == \"count\" and (r.event == \"OFFLINE\" or r.event == \"HEARTBEAT_LOST\"))\n  |> group()\n  |> map(fn: (r) => ({_time: r._time, name: \"ESP32 \" + r.device, _value: \"OFFLINE\"}))\npc = from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"controller\" and r._field == \"state_code\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false, timeSrc: \"_start\")\n  |> group()\n  |> map(fn: (r) => ({_time: r._time, name: \"PC \" + r.controller, _value: if r._value == 1 then \"PAUSED\" else \"RUNNING\"}))\npcOff = from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r._field == \"count\" and (r.event == \"CTRL_SHUTDOWN\" or r.event == \"CTRL_STOPPED\" or r.event == \"CTRL_OFFLINE\" or r.event == \"CTRL_LOST\"))\n  |> group()\n  |> map(fn: (r) => ({_time: r._time, name: \"PC \" + r.device, _value: if r.event == \"CTRL_SHUTDOWN\" then \"SHUT DOWN\" else \"OFF\"}))\nunion(tables: [esp, espOff, pc, pcOff])\n  |> group(columns: [\"name\"])\n  |> sort(columns: [\"_time\"])",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"state_code\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: if r._value == 2 then \"TRIPPED\" else if r._value == 1 then \"WARNING\" else \"NORMAL\"}))"
+          }
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "displayName": "${__field.labels.device}",
+          "displayName": "${__field.labels.name}",
           "mappings": [
             {
               "type": "value",
@@ -678,79 +863,26 @@
                 "TRIPPED": {
                   "color": "red",
                   "index": 2
-                }
-              }
-            }
-          ],
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "custom": {
-            "fillOpacity": 80,
-            "lineWidth": 0,
-            "insertNulls": 3000
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "showValue": "auto",
-        "mergeValues": true,
-        "rowHeight": 0.8,
-        "legend": {
-          "showLegend": false
-        }
-      },
-      "transformations": []
-    },
-    {
-      "id": 13,
-      "type": "state-timeline",
-      "title": "Protected computers",
-      "description": "From each computer's check-ins. A gap means it stopped checking in (shut down, stopped or lost).",
-      "datasource": {
-        "type": "influxdb",
-        "uid": "influx-safety"
-      },
-      "gridPos": {
-        "x": 12,
-        "y": 15,
-        "w": 12,
-        "h": 5
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "influxdb",
-            "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"controller\" and r._field == \"state_code\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: if r._value == 1 then \"PAUSED\" else \"RUN\"}))"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "displayName": "${__field.labels.controller}",
-          "mappings": [
-            {
-              "type": "value",
-              "options": {
-                "RUN": {
+                },
+                "OFFLINE": {
+                  "color": "#8e8e8e",
+                  "index": 3
+                },
+                "RUNNING": {
                   "color": "green",
-                  "index": 0
+                  "index": 4
                 },
                 "PAUSED": {
                   "color": "yellow",
-                  "index": 1
+                  "index": 5
+                },
+                "SHUT DOWN": {
+                  "color": "red",
+                  "index": 6
+                },
+                "OFF": {
+                  "color": "#8e8e8e",
+                  "index": 7
                 }
               }
             }
@@ -768,9 +900,8 @@
             ]
           },
           "custom": {
-            "fillOpacity": 80,
-            "lineWidth": 0,
-            "insertNulls": 3000
+            "fillOpacity": 85,
+            "lineWidth": 0
           }
         },
         "overrides": []
@@ -778,100 +909,57 @@
       "options": {
         "showValue": "auto",
         "mergeValues": true,
-        "rowHeight": 0.8,
+        "rowHeight": 0.85,
+        "alignValue": "center",
         "legend": {
           "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
         }
       },
-      "transformations": []
+      "id": 12,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influx-safety"
+      }
     },
     {
-      "id": 14,
       "type": "row",
       "title": "Events",
       "collapsed": false,
+      "panels": [],
       "gridPos": {
         "x": 0,
-        "y": 20,
+        "y": 21,
         "w": 24,
         "h": 1
       },
-      "panels": []
-    },
-    {
-      "id": 15,
-      "type": "piechart",
-      "title": "Trips by cause",
-      "description": "",
+      "id": 13,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "table",
+      "title": "Event log",
+      "description": "Every trip, ACK, warning, reboot, missed heartbeat and computer change, newest first.",
       "gridPos": {
         "x": 0,
-        "y": 21,
-        "w": 6,
+        "y": 22,
+        "w": 24,
         "h": 9
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\")\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\n  |> sort(columns: [\"_time\"], desc: true)\n  |> limit(n: 50)\n  |> keep(columns: [\"_time\", \"device\", \"event\", \"cause\", \"value\", \"limit\", \"ack_s\", \"confirm_ms\", \"detail\"])",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\" and r.event == \"TRIP\" and r._field == \"count\")\n  |> group(columns: [\"cause\"])\n  |> sum()\n  |> keep(columns: [\"cause\", \"_value\"])"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "noValue": "no trips",
-          "displayName": "${__field.labels.cause}"
-        },
-        "overrides": []
-      },
-      "options": {
-        "pieType": "donut",
-        "displayLabels": [
-          "name",
-          "value"
-        ],
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "values": false
-        }
-      },
-      "transformations": []
-    },
-    {
-      "id": 16,
-      "type": "table",
-      "title": "Recent events",
-      "description": "Every event the hub recorded: trips, ACKs, warnings, reboots, lost heartbeats and computers shutting down.",
-      "datasource": {
-        "type": "influxdb",
-        "uid": "influx-safety"
-      },
-      "gridPos": {
-        "x": 6,
-        "y": 21,
-        "w": 18,
-        "h": 9
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "influxdb",
-            "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"event\")\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\n  |> sort(columns: [\"_time\"], desc: true)\n  |> limit(n: 50)\n  |> keep(columns: [\"_time\", \"device\", \"event\", \"cause\", \"value\", \"limit\", \"ack_s\", \"confirm_ms\", \"detail\"])"
+          }
         }
       ],
       "fieldConfig": {
@@ -880,132 +968,7 @@
             "align": "auto"
           }
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "_time"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "Time"
-              },
-              {
-                "id": "unit",
-                "value": "time:MM-DD HH:mm:ss"
-              },
-              {
-                "id": "custom.width",
-                "value": 130
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "event"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 140
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "cause"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 90
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "value"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 70
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "limit"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 60
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "device"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "Device"
-              },
-              {
-                "id": "custom.width",
-                "value": 130
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "ack_s"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "ACK (s)"
-              },
-              {
-                "id": "decimals",
-                "value": 1
-              },
-              {
-                "id": "custom.width",
-                "value": 100
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "confirm_ms"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "Shutdown (ms)"
-              },
-              {
-                "id": "decimals",
-                "value": 0
-              },
-              {
-                "id": "custom.width",
-                "value": 130
-              }
-            ]
-          }
-        ]
+        "overrides": []
       },
       "options": {
         "showHeader": true,
@@ -1025,47 +988,62 @@
               "ack_s": 6,
               "confirm_ms": 7,
               "detail": 8
+            },
+            "renameByName": {
+              "_time": "Time",
+              "device": "Source",
+              "event": "Event",
+              "cause": "Cause",
+              "value": "Value",
+              "limit": "Limit",
+              "ack_s": "ACK after (s)",
+              "confirm_ms": "Shutdown after (ms)",
+              "detail": "Detail"
             }
           }
         }
-      ]
-    },
-    {
-      "id": 17,
-      "type": "row",
-      "title": "Device health",
-      "collapsed": false,
-      "gridPos": {
-        "x": 0,
-        "y": 30,
-        "w": 24,
-        "h": 1
-      },
-      "panels": []
-    },
-    {
-      "id": 18,
-      "type": "timeseries",
-      "title": "Wi-Fi signal",
-      "description": "",
+      ],
+      "id": 14,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "row",
+      "title": "ESP32 health",
+      "collapsed": false,
+      "panels": [],
       "gridPos": {
         "x": 0,
         "y": 31,
-        "w": 8,
+        "w": 24,
+        "h": 1
+      },
+      "id": 15,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influx-safety"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Wi-Fi signal",
+      "description": "ESP32 signal strength. Above −67 dBm is good; below −80 dBm expect dropouts.",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
         "h": 7
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"rssi\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"rssi\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)"
+          }
         }
       ],
       "fieldConfig": {
@@ -1076,88 +1054,74 @@
             "lineWidth": 2,
             "fillOpacity": 8,
             "showPoints": "never",
-            "spanNulls": 30000
-          }
+            "spanNulls": 30000,
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": -100
+              },
+              {
+                "color": "orange",
+                "value": -80
+              },
+              {
+                "color": "transparent",
+                "value": -67
+              }
+            ]
+          },
+          "min": -100,
+          "max": -20
         },
         "overrides": []
       },
       "options": {
         "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        }
-      },
-      "transformations": []
-    },
-    {
-      "id": 19,
-      "type": "timeseries",
-      "title": "Temperature",
-      "description": "",
-      "datasource": {
-        "type": "influxdb",
-        "uid": "influx-safety"
-      },
-      "gridPos": {
-        "x": 8,
-        "y": 31,
-        "w": 8,
-        "h": 7
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "influxdb",
-            "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"temp_c\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "celsius",
-          "displayName": "${__field.labels.device}",
-          "custom": {
-            "lineWidth": 2,
-            "fillOpacity": 8,
-            "showPoints": "never",
-            "spanNulls": 30000
-          }
+          "showLegend": false
         },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
         }
       },
-      "transformations": []
-    },
-    {
-      "id": 20,
-      "type": "timeseries",
-      "title": "Slowest safety cycle",
-      "description": "Longest 5 ms safety-task cycle since the previous heartbeat. Should stay far below 5000 µs.",
+      "id": 16,
       "datasource": {
         "type": "influxdb",
         "uid": "influx-safety"
-      },
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Safety loop time",
+      "description": "Slowest 5 ms safety-loop cycle per heartbeat. Must stay under 5000 µs (the red area): the higher the line, the less headroom the safety task has.",
       "gridPos": {
-        "x": 16,
-        "y": 31,
-        "w": 8,
+        "x": 12,
+        "y": 32,
+        "w": 12,
         "h": 7
       },
       "targets": [
         {
+          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and r._field == \"max_loop_us\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)",
           "refId": "A",
           "datasource": {
             "type": "influxdb",
             "uid": "influx-safety"
-          },
-          "query": "from(bucket: \"safety\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"heartbeat\" and (r._field == \"max_loop_us\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)"
+          }
         }
       ],
       "fieldConfig": {
@@ -1168,18 +1132,46 @@
             "lineWidth": 2,
             "fillOpacity": 8,
             "showPoints": "never",
-            "spanNulls": 30000
-          }
+            "spanNulls": 30000,
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 5000
+              }
+            ]
+          },
+          "min": 0
         },
         "overrides": []
       },
       "options": {
         "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
         }
       },
-      "transformations": []
+      "id": 17,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influx-safety"
+      }
     }
   ]
 }

@@ -38,6 +38,12 @@ echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stab
 echo "== Installing InfluxDB 2 and Grafana"
 sudo apt-get update -qq
 sudo apt-get install -y influxdb2 influxdb2-cli grafana jq
+# influxd runs as user influxdb and reads /etc/influxdb/config.toml, so the
+# folder must stay readable (an earlier version of this script locked it to
+# root, and InfluxDB then failed on the next start). The admin token file in
+# it is protected by its own 600 permissions.
+sudo install -d -m 755 /etc/influxdb
+sudo chmod 755 /etc/influxdb
 sudo systemctl enable --now influxdb
 for _ in $(seq 1 30); do curl -fs "$INFLUX_HOST/health" > /dev/null && break; sleep 1; done
 
@@ -47,10 +53,8 @@ if curl -fs "$INFLUX_HOST/api/v2/setup" | jq -e '.allowed' > /dev/null; then
   admin_token="$(openssl rand -hex 32)"
   influx setup --force --org safety --bucket safety --retention 30d \
     --username admin --password "$admin_pw" --token "$admin_token" > /dev/null
-  sudo install -d -m 700 /etc/influxdb
   printf 'INFLUX_ADMIN_USER=admin\nINFLUX_ADMIN_PASSWORD=%s\nINFLUX_ADMIN_TOKEN=%s\n' "$admin_pw" "$admin_token" \
-    | sudo tee "$ADMIN_ENV" > /dev/null
-  sudo chmod 600 "$ADMIN_ENV"
+    | sudo install -m 600 -o root -g root /dev/stdin "$ADMIN_ENV"
 fi
 admin_token="$(sudo sed -n 's/^INFLUX_ADMIN_TOKEN=//p' "$ADMIN_ENV")"
 [ -n "$admin_token" ] || { echo "InfluxDB is already set up but $ADMIN_ENV is missing. Put INFLUX_ADMIN_TOKEN=<all-access token> in it and re-run."; exit 1; }
