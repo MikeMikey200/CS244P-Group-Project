@@ -1,0 +1,11 @@
+pattern write iot/%u/heartbeat
+pattern write iot/%u/event
+pattern write iot/%u/status
+pattern write ctrl/%u/heartbeat
+pattern write ctrl/%u/status
+
+pattern read iot/+/heartbeat
+pattern read iot/+/event
+pattern read iot/+/status
+pattern read ctrl/+/heartbeat
+pattern read ctrl/+/status

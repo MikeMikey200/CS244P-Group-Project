@@ -1,383 +1,323 @@
+#include <Arduino.h>
+#include <esp_task_wdt.h>
+#include <math.h>
 #include "safety.h"
-#include <Wire.h>
-#include "iot_pins.h"
+#include "config.h"
+#include "types.h"
+#include "shared.h"
+#include "mpu6050.h"
+#include "oled.h"
 
-namespace {
-	// MPU-6050 registers
-	constexpr uint8_t MPU_PWR_MGMT_1   = 0x6B;
-	constexpr uint8_t MPU_ACCEL_CONFIG = 0x1C;  // Bits [4:3] AFS_SEL: 0=+-2g, 1=+-4g, 2=+-8g, 3=+-16g
-  constexpr uint8_t MPU_WHO_AM_I     = 0x75;
-  constexpr uint8_t MPU_ACCEL_XOUT_H = 0x3B;
-  constexpr float   ACCEL_LSB_PER_G  = 4096.0f; // 4096 LSB/g for +/-8g full-scale range
+constexpr int BUZZER_CHANNEL = 4;   // LEDC channel for the buzzer tone
 
-	// Servo PWN Configuration
-	constexpr int SERVO_CH       			= 2;
-  constexpr int SERVO_HZ       			= 50;
-  constexpr int SERVO_RES_BITS 			= 16;
-  constexpr int SERVO_MIN_US   			= 600;
-  constexpr int SERVO_MAX_US   			= 2400;
-	constexpr int SERVO_UNLOCKED_DEG 	= 90;
-  constexpr int SERVO_LOCKED_DEG   	= 0;
+// Trip state
+static State    safetyState = State::TRIPPED;   // fail safe: always start tripped
+static Cause    tripCause   = Cause::BOOT;
+static float    tripValue = NAN, tripLimit = NAN;
+static uint32_t tripAtMs = 0;
+static bool     ackReady = false;               // conditions normal long enough for ACK to reset
 
-	constexpr int SAMPLE_RATE = 200;
-	constexpr uint32_t SAMPLE_PERIOD_MS = 1000 / SAMPLE_RATE;
+// Tilt filter and the latest readings
+static Vec3  gyroBias{0, 0, 0};
+static Vec3  upVector{0, 0, 1};     // filtered "up" direction in the sensor's frame
+static Vec3  uprightRef{0, 0, 1};   // what "upright" looks like; set by CAL, saved in flash
+static bool  filterReady = false;
+static Vec3  accelG{0, 0, 0};
+static float tiltDeg = 0, dynamicG = 0, vibRms = 0, peakDynamicG = 0;
 
-	// mutex lock protecting shared state between SafetyTask and loop()
-	portMUX_TYPE stateMutex = portMUX_INITIALIZER_UNLOCKED;
-	
-	SafetyConfig config;
-	SafetyState currentState 	= NORMAL;
-	String tripCause 					= "NONE";
-	int currentServoAngle 		= SERVO_UNLOCKED_DEG;
+// Sensor health
+static bool     sensorOk = false;
+static uint16_t failedReads = 0, identicalSamples = 0, goodSamplesInRow = 0;
+static uint8_t  previousRaw[MPU_SAMPLE_BYTES] = {0};
+static uint32_t lastSensorResetMs = 0;
 
-	float lastAx = 0.0f, lastAy = 0.0f, lastAz = 0.0f;
-	float currentTiltDegree = 0.0f;
-	float currentVibRms  		= 0.0f;
-  float intervalPeakG  		= 0.0f;
-  uint32_t totalTrips  		= 0;
-  uint32_t maxLoopUs   		= 0;
-  bool mpuOk           		= false;
+// Detection
+static bool     tiltOverLimit = false;
+static uint32_t tiltOverSinceMs = 0;
+static uint16_t vibOverWindows = 0, impactSamplesOver = 0;
+static float    impactPeak = 0;
+static uint32_t normalSinceMs = 0;
+static const char* notReadyReason = "SETTLING";
+static uint32_t lastNearLimitMs = 0, lastWarnEventMs = 0;
+static bool     warnEverSent = false;
 
-	constexpr size_t EVENT_QUEUE_SIZE = 8;
-	SafetyEvent eventQueue[EVENT_QUEUE_SIZE];
-	size_t eventHead  = 0;
-	size_t eventTail  = 0; 
-	size_t eventCount = 0; // number of pending events in buffer
+// Running sums for the current 1 s vibration window (per axis: sum and sum of squares)
+static double   vibSumX = 0, vibSumY = 0, vibSumZ = 0, vibSumSqX = 0, vibSumSqY = 0, vibSumSqZ = 0;
+static uint16_t vibSampleCount = 0;
 
-	uint32_t usToDuty(int us) {
-    return (uint32_t)us * 65536 / 20000;
-  }
+// Buttons: disagreeCount = samples in a row the pin has disagreed with isDown (debouncing)
+struct Button { uint8_t pin; uint8_t disagreeCount; bool isDown; };
+static Button ackButton{BTN_ACK, 0, false}, estopButton{BTN_ESTOP, 0, false};
+static uint16_t currentBuzzerHz = 0;
 
-	void writeServoAngle(int angle, int& currentAngleOut) {
-    int pulse = map(angle, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
-    ledcWrite(SERVO_CH, usToDuty(pulse));
-    currentAngleOut = angle;
-  }
-	
-	bool mpuWriteReg(uint8_t reg, uint8_t value) {
-    Wire.beginTransmission(IoTPins::MPU6050_ADDR);
-    Wire.write(reg);
-    Wire.write(value);
-    return Wire.endTransmission() == 0;
-  }
+// Debounced: true once, on the press.
+static bool buttonPressed(Button& button) {
+  const bool pinLow = digitalRead(button.pin) == LOW;  // INPUT_PULLUP, button to GND
+  if (pinLow == button.isDown) { button.disagreeCount = 0; return false; }
+  if (++button.disagreeCount < DEBOUNCE_SAMPLES) return false;
+  button.disagreeCount = 0;
+  button.isDown = pinLow;
+  return pinLow;
+}
 
-	bool mpuReadRegs(uint8_t reg, uint8_t* buf, uint8_t len) {
-    Wire.beginTransmission(IoTPins::MPU6050_ADDR);
-    Wire.write(reg);
-    Wire.endTransmission(false);
+// Lock out and send TRIP, every controller's order to shut down. The first cause wins until ACK.
+static void trip(Cause cause, float value, float limit, uint32_t now) {
+  if (safetyState == State::TRIPPED) return;
+  safetyState = State::TRIPPED;
+  tripCause = cause;
+  tripValue = value;
+  tripLimit = limit;
+  tripAtMs = now;
+  pushEvent(EvType::TRIP, cause, value, limit);
+}
 
-    uint8_t request = Wire.requestFrom(IoTPins::MPU6050_ADDR, len);
-    if (request < len) return false;
-    for (int i = 0; i < len; i++) buf[i] = Wire.read();
-    return true;
-  }
-
-	bool readAccelG(float& ax, float& ay, float& az) {
-    uint8_t raw[6];
-    if (!mpuReadRegs(MPU_ACCEL_XOUT_H, raw, 6)) return false;
-
-    int16_t rx = (int16_t)((raw[0] << 8) | raw[1]);
-    int16_t ry = (int16_t)((raw[2] << 8) | raw[3]);
-    int16_t rz = (int16_t)((raw[4] << 8) | raw[5]);
-
-    ax = rx / ACCEL_LSB_PER_G;
-    ay = ry / ACCEL_LSB_PER_G;
-    az = rz / ACCEL_LSB_PER_G;
-    return true;
-  }
-
-	// queue asynchronous safety event for MQTT to publish
-	void queueEventLocked(const String& type, const String& cause, float val, float lim) {
-    eventQueue[eventTail].pending = true;
-    eventQueue[eventTail].eventType = type;
-    eventQueue[eventTail].cause = cause;
-    eventQueue[eventTail].value = val;
-    eventQueue[eventTail].limit = lim;
-    eventQueue[eventTail].timestampMs = millis();
-
-    eventTail = (eventTail + 1) % EVENT_QUEUE_SIZE;
-    if (eventCount < EVENT_QUEUE_SIZE) {
-      eventCount++;
+// Read the MPU-6050 and update tilt, impact and vibration. Returns true when a 1 s window finished.
+static bool sensorStep(float dt, uint32_t now) {
+  uint8_t sample[MPU_SAMPLE_BYTES];
+  const bool readOk = mpuReadSample(sample);
+  bool isNewSample = false;
+  if (readOk) {
+    failedReads = 0;
+    if (memcmp(sample, previousRaw, sizeof sample) == 0) {
+      if (identicalSamples < 0xFFFF) identicalSamples++;
     } else {
-      eventHead = (eventHead + 1) % EVENT_QUEUE_SIZE;
+      identicalSamples = 0;
+      isNewSample = true;
     }
+    memcpy(previousRaw, sample, sizeof sample);
+  } else if (failedReads < 0xFFFF) {
+    failedReads++;
   }
 
-	// trigger a trip and lock the servo
-	void triggerTripLocked(const String& cause, float val, float lim) {
-    if (currentState == TRIPPED) {
-			return;
-		}
-    currentState = TRIPPED;
-    tripCause = cause;
-    totalTrips++;
-
-    writeServoAngle(SERVO_LOCKED_DEG, currentServoAngle);
-    queueEventLocked("TRIP", cause, val, lim);
+  // Missing or frozen data is a fault, and a fault trips. Try to wake the chip once a second.
+  if (failedReads >= SENSOR_MAX_FAILS || identicalSamples >= SENSOR_FROZEN_SAMPLES) {
+    goodSamplesInRow = 0;
+    if (sensorOk) {
+      sensorOk = false;
+      trip(Cause::SENSOR, NAN, NAN, now);
+    }
+    if (now - lastSensorResetMs >= 1000) {
+      lastSensorResetMs = now;
+      mpuConfigure();
+      filterReady = false;
+    }
+  } else if (isNewSample && !sensorOk && ++goodSamplesInRow >= SENSOR_RECOVER_SAMPLES) {
+    sensorOk = true;
+  } else if (!readOk) {
+    goodSamplesInRow = 0;
   }
+  if (!isNewSample) return false;
 
-	// FreeRTOS task for monitoring safety conditions
-	void safetyTask(void* pvParameters) {
-		(void)pvParameters;
-		// current FreeRTOS tick count, 1 tick = 1 ms, similarly to millis()
-		TickType_t xLastAwakeTime = xTaskGetTickCount();
-		// based on the proposal 200 Hz sensor sampling rate so OS tick period is 5 ms
-		const TickType_t xPeriod = pdMS_TO_TICKS(SAMPLE_PERIOD_MS);
-
-		uint32_t tiltExceedStartMs = 0;
-    int consecutiveImpacts = 0;
-    int consecutiveVibWindows = 0;
-    double vibSumSq = 0.0;
-    int vibSampleCount = 0;
-    bool prevAckPressed = false;
-
-		for (;;) {
-			uint32_t loopStartUs = micros();
-
-			bool ackPressed = (digitalRead(IoTPins::BUTTON_1) == LOW);
-			bool estopPressed = (digitalRead(IoTPins::BUTTON_2) == LOW);
-
-			float ax = 0.0f, ay = 0.0f, az = 0.0f;
-			bool sensorReadOk = readAccelG(ax, ay, az);
-
-			// entering critical section
-			portENTER_CRITICAL(&stateMutex);
-			mpuOk = sensorReadOk;
-
-			if (estopPressed) {
-				triggerTripLocked("ESTOP", 1.0f, 1.0f);
-			}
-
-			if (sensorReadOk) {
-				lastAx = ax;
-				lastAy = ay;
-				lastAz = az;
-
-				float mag = sqrtf(ax * ax + ay * ay + az * az);
-				float dynG = fabsf(mag - 1.0f);
-        float tilt = atan2f(sqrtf(ax * ax + ay * ay), fabsf(az)) * (180.0f / PI);
-
-				currentTiltDegree = tilt;
-				if (dynG > intervalPeakG) {
-					intervalPeakG = dynG;
-				}
-
-				// impact check
-				if (dynG >= config.impactLimitG) {
-					consecutiveImpacts++;
-					if (consecutiveImpacts >= config.impactSamples) {
-						triggerTripLocked("IMPACT", dynG, config.impactLimitG);
-					}
-				} else {
-					consecutiveImpacts = 0;
-				}
-
-				// sustained tilt check
-				if (tilt >= config.tiltLimitDegree) {
-					if (tiltExceedStartMs == 0) {
-						tiltExceedStartMs = millis();
-					}
-					if (millis() - tiltExceedStartMs >= config.tiltHoldMs) {
-						triggerTripLocked("TILT", tilt, config.tiltLimitDegree);
-					}
-				} else {
-					tiltExceedStartMs = 0;
-				}
-
-				// 1s vibration check
-				vibSumSq += dynG * dynG;
-				vibSampleCount++;
-				if (vibSampleCount >= SAMPLE_RATE) {
-					float rms = sqrtf((float)(vibSumSq / SAMPLE_RATE));
-					currentVibRms = rms;
-					vibSumSq = 0.0;
-					vibSampleCount = 0;
-
-					if (rms >= config.vibrationLimitG) {
-						consecutiveVibWindows++;
-						if (consecutiveVibWindows >= config.vibrationWindows) {
-							triggerTripLocked("VIBRATION", rms, config.vibrationLimitG);
-						}
-					} else {
-						consecutiveVibWindows = 0;
-					}
-				}
-
-				// early warning check
-				bool isWarningLevel = (tilt >= config.tiltLimitDegree * config.warnFraction) ||
-                      				(currentVibRms >= config.vibrationLimitG * config.warnFraction) ||
-                      				(dynG >= config.impactLimitG * config.warnFraction);
-
-				if (currentState == NORMAL) {
-					if (isWarningLevel) {	
-						currentState = WARNING;
-						queueEventLocked("WARNING", "WARN_" + String((int)(config.warnFraction * 100)) + "PERCENT", tilt, config.tiltLimitDegree * config.warnFraction);
-					}
-				} else if (currentState == WARNING) {
-					if (!isWarningLevel) {
-    				currentState = NORMAL;
-  				}
-				}
-			}
-
-			// acknowledge button check
-			if (ackPressed && !prevAckPressed && currentState == TRIPPED) {
-				bool safeToReset = sensorReadOk && 
-													 !estopPressed && 
-													 (currentTiltDegree < config.tiltLimitDegree) && 
-													 (currentVibRms < config.vibrationLimitG);
-				if (safeToReset) {
-					currentState = NORMAL;
-					tripCause = "NONE";
-					writeServoAngle(SERVO_UNLOCKED_DEG, currentServoAngle);
-					queueEventLocked("ACK", "MANUAL_RESET", 0.0f, 0.0f);
-				} else {
-					queueEventLocked("ACK_REJECTED", tripCause, currentTiltDegree, config.tiltLimitDegree);
-				}
-			}
-			prevAckPressed = ackPressed;
-
-			// buzzer check
-			if (currentState == NORMAL) {
-				digitalWrite(IoTPins::LED_3, HIGH);
-        digitalWrite(IoTPins::LED_2, LOW);
-        digitalWrite(IoTPins::LED_1, LOW);
-				noTone(IoTPins::BUZZER);
-			} else if (currentState == WARNING) {
-				digitalWrite(IoTPins::LED_3, LOW);
-        digitalWrite(IoTPins::LED_2, HIGH);
-        digitalWrite(IoTPins::LED_1, LOW);
-				noTone(IoTPins::BUZZER);
-			} else if (currentState == TRIPPED) {
-				digitalWrite(IoTPins::LED_3, LOW);
-        digitalWrite(IoTPins::LED_2, LOW);
-				bool flash = (millis() / 250) % 2 == 0;
-        digitalWrite(IoTPins::LED_1, flash ? HIGH : LOW);
-				if (flash) {
-					tone(IoTPins::BUZZER, 2000);
-				} else {
-					noTone(IoTPins::BUZZER);
-				}
-			}
-
-			uint32_t elapsedUs = micros() - loopStartUs;
-			if (elapsedUs > maxLoopUs) {
-				maxLoopUs = elapsedUs;
-			}
-			portEXIT_CRITICAL(&stateMutex);
-
-			// unlike delay(ms), where it has ms + execution time, vTaskDelayUntil() maintains the exact 200 Hz sampling rate
-			vTaskDelayUntil(&xLastAwakeTime, xPeriod);
-		}
-	}
-}
-
-void initSafety() {
-	pinMode(IoTPins::LED_1, OUTPUT);
-  pinMode(IoTPins::LED_2, OUTPUT);
-  pinMode(IoTPins::LED_3, OUTPUT);
-  digitalWrite(IoTPins::LED_1, LOW);
-  digitalWrite(IoTPins::LED_2, LOW);
-  digitalWrite(IoTPins::LED_3, LOW);
-
-  pinMode(IoTPins::BUZZER, OUTPUT);
-  noTone(IoTPins::BUZZER);
-
-  pinMode(IoTPins::BUTTON_1, INPUT_PULLUP);
-  pinMode(IoTPins::BUTTON_2, INPUT_PULLUP);
-
-  ledcSetup(SERVO_CH, SERVO_HZ, SERVO_RES_BITS);
-  ledcAttachPin(IoTPins::SERVO_PWM, SERVO_CH);
-  writeServoAngle(SERVO_UNLOCKED_DEG, currentServoAngle);
-
-	mpuWriteReg(MPU_PWR_MGMT_1, 0x00);
-	mpuWriteReg(MPU_ACCEL_CONFIG, 0x10); // +/-8g full range
-  uint8_t who = 0;
-  if (mpuReadRegs(MPU_WHO_AM_I, &who, 1)) {
-    Serial.print("MPU-6050 WHO_AM_I = 0x");
-    Serial.println(who, HEX);
-  } else {
-    Serial.println("MPU-6050 not responding (check SDA/SCL wiring and address)");
+  // Tilt: complementary filter on the "up" vector
+  Vec3 gyroDps;
+  decodeRaw(sample, accelG, gyroDps);
+  gyroDps = vsub(gyroDps, gyroBias);
+  const float accelMagnitude = vnorm(accelG);
+  if (!filterReady) {
+    if (accelMagnitude < 0.5f) return false;
+    upVector = vscale(accelG, 1.0f / accelMagnitude);
+    filterReady = true;
   }
-}
-
-void startSafetyTask() {
-	// Param: task function, task name, stack size, parameters, priority, task handle, core number
-	// stack size = 4096 bytes, amount of RAM on ESP32
-	// priority = 2 because the safety task must run before loop()
-	// core number = 1 because the safety task runs on core 1 and ESP32 has 2 cores
-  xTaskCreatePinnedToCore(safetyTask, "SafetyTask", 4096, nullptr, 2, nullptr, 1);
-}
-
-TelemetrySnapshot getTelemetrySnapshot(bool resetIntervalStats) {
-  TelemetrySnapshot snap;
-  portENTER_CRITICAL(&stateMutex);
-  snap.state = currentState;
-  snap.cause = tripCause;
-  snap.accel.x = lastAx;
-  snap.accel.y = lastAy;
-  snap.accel.z = lastAz;
-  snap.tiltDegree = currentTiltDegree;
-  snap.vibRms = currentVibRms;
-  snap.peakG = intervalPeakG;
-  snap.servoAngle = currentServoAngle;
-  snap.trips = totalTrips;
-  snap.maxLoopUs = maxLoopUs;
-  snap.sensorOk = mpuOk;
-  snap.config = config;
-
-  if (resetIntervalStats) {
-    intervalPeakG = 0.0f;
-    maxLoopUs     = 0;
+  // 1) Rotate "up" by what the gyro measured this step
+  const Vec3 rotation = vscale(gyroDps, DEG_TO_RAD * dt);
+  Vec3 predicted = vadd(upVector, vcross(upVector, rotation));
+  // 2) Pull it toward the accelerometer, but only when that reads about 1 g (not during a jolt)
+  if (accelMagnitude > ACCEL_TRUST_MIN_G && accelMagnitude < ACCEL_TRUST_MAX_G) {
+    predicted = vadd(vscale(predicted, FILTER_ALPHA), vscale(accelG, (1.0f - FILTER_ALPHA) / accelMagnitude));
   }
-  portEXIT_CRITICAL(&stateMutex);
-  return snap;
-}
+  upVector = vunit(predicted);
+  tiltDeg = acosf(constrain(vdot(upVector, uprightRef), -1.0f, 1.0f)) * RAD_TO_DEG;
 
-SafetyEvent consumePendingEvent() {
-  SafetyEvent event;
-	event.pending = false;
+  // Impact: acceleration with gravity removed
+  dynamicG = vnorm(vsub(accelG, upVector));
+  peakDynamicG = max(peakDynamicG, dynamicG);
 
-  portENTER_CRITICAL(&stateMutex);
-	if (eventCount > 0) {
-		event = eventQueue[eventHead];
-		eventQueue[eventHead].pending = false;
-		eventHead = (eventHead + 1) % EVENT_QUEUE_SIZE;
-		eventCount--;
-	}
-  portEXIT_CRITICAL(&stateMutex);
-	
-  return event;
-}
-
-bool updateSafetyConfig(const SafetyConfig& newConfig) {
-	// reasonable limits i believed
-  if (newConfig.tiltLimitDegree < 5.0f || newConfig.tiltLimitDegree > 85.0f) return false;
-  if (newConfig.tiltHoldMs < 100 || newConfig.tiltHoldMs > 10000) return false;
-  if (newConfig.vibrationLimitG < 0.05f || newConfig.vibrationLimitG > 5.0f) return false;
-  if (newConfig.vibrationWindows < 1 || newConfig.vibrationWindows > 30) return false;
-  if (newConfig.impactLimitG < 0.2f || newConfig.impactLimitG > 16.0f) return false;
-  if (newConfig.impactSamples < 1 || newConfig.impactSamples > 50) return false;
-  if (newConfig.warnFraction < 0.3f || newConfig.warnFraction > 0.95f) return false;
-
-  portENTER_CRITICAL(&stateMutex);
-  config = newConfig;
-  queueEventLocked("CONFIG", "UPDATED", 0.0f, 0.0f);
-  portEXIT_CRITICAL(&stateMutex);
+  // Vibration: RMS of acceleration about its mean, per 1 s window
+  vibSumX += accelG.x; vibSumY += accelG.y; vibSumZ += accelG.z;
+  vibSumSqX += (double)accelG.x * accelG.x; vibSumSqY += (double)accelG.y * accelG.y; vibSumSqZ += (double)accelG.z * accelG.z;
+  if (++vibSampleCount < VIB_WINDOW_SAMPLES) return false;
+  const double sampleCount = vibSampleCount;
+  const double variance = (vibSumSqX / sampleCount - (vibSumX / sampleCount) * (vibSumX / sampleCount))
+                        + (vibSumSqY / sampleCount - (vibSumY / sampleCount) * (vibSumY / sampleCount))
+                        + (vibSumSqZ / sampleCount - (vibSumZ / sampleCount) * (vibSumZ / sampleCount));
+  vibRms = variance > 0 ? (float)sqrt(variance) : 0.0f;
+  vibSumX = vibSumY = vibSumZ = vibSumSqX = vibSumSqY = vibSumSqZ = 0;
+  vibSampleCount = 0;
   return true;
 }
 
-void setServoAngleManual(int angle) {
-  portENTER_CRITICAL(&stateMutex);
-  writeServoAngle(angle, currentServoAngle);
-  portEXIT_CRITICAL(&stateMutex);
+// Trip, warn, and decide whether conditions have been normal long enough for ACK.
+static void detectStep(uint32_t now, bool windowDone) {
+  const bool readingsValid = sensorOk && filterReady;
+  if (readingsValid) {
+    if (tiltDeg > TILT_LIMIT_DEG) {
+      if (!tiltOverLimit) { tiltOverLimit = true; tiltOverSinceMs = now; }
+      if (now - tiltOverSinceMs >= TILT_HOLD_MS) trip(Cause::TILT, tiltDeg, TILT_LIMIT_DEG, now);
+    } else {
+      tiltOverLimit = false;
+    }
+
+    if (windowDone) {
+      vibOverWindows = vibRms > VIB_LIMIT_G ? vibOverWindows + 1 : 0;
+      if (vibOverWindows >= VIB_WINDOWS) trip(Cause::VIBRATION, vibRms, VIB_LIMIT_G, now);
+    }
+
+    if (dynamicG > IMPACT_LIMIT_G) {
+      impactSamplesOver++;
+      impactPeak = max(impactPeak, dynamicG);
+      if (impactSamplesOver >= IMPACT_SAMPLES) trip(Cause::IMPACT, impactPeak, IMPACT_LIMIT_G, now);
+    } else {
+      impactSamplesOver = 0;
+      impactPeak = 0;
+    }
+
+    // Early warning: any reading above WARN_FRACTION of its limit
+    Cause nearCause = Cause::NONE;
+    float nearValue = NAN, nearLimit = NAN;
+    if      (tiltDeg  > WARN_FRACTION * TILT_LIMIT_DEG) { nearCause = Cause::TILT;      nearValue = tiltDeg;  nearLimit = TILT_LIMIT_DEG; }
+    else if (vibRms   > WARN_FRACTION * VIB_LIMIT_G)    { nearCause = Cause::VIBRATION; nearValue = vibRms;   nearLimit = VIB_LIMIT_G; }
+    else if (dynamicG > WARN_FRACTION * IMPACT_LIMIT_G) { nearCause = Cause::IMPACT;    nearValue = dynamicG; nearLimit = IMPACT_LIMIT_G; }
+    if (nearCause != Cause::NONE) {
+      lastNearLimitMs = now;
+      if (safetyState == State::NORMAL) {
+        safetyState = State::WARNING;
+        if (!warnEverSent || now - lastWarnEventMs >= WARN_EVENT_GAP_MS) {
+          pushEvent(EvType::WARNING, Cause::NONE, nearValue, nearLimit, causeName(nearCause));
+          lastWarnEventMs = now;
+          warnEverSent = true;
+        }
+      }
+    }
+  }
+  if (safetyState == State::WARNING && now - lastNearLimitMs >= WARN_HOLD_MS) safetyState = State::NORMAL;
+
+  const char* reason = nullptr;
+  if      (!readingsValid)                              reason = "SENSOR";
+  else if (tiltDeg > TILT_LIMIT_DEG * ACK_TILT_FRACTION) reason = "TILT";
+  else if (vibRms > VIB_LIMIT_G)                         reason = "VIBRATION";
+  else if (dynamicG > IMPACT_LIMIT_G)                    reason = "IMPACT";
+  if (reason) { normalSinceMs = now; notReadyReason = reason; }
+  else if (now - normalSinceMs < ACK_STABLE_MS) notReadyReason = "SETTLING";
+  ackReady = readingsValid && now - normalSinceMs >= ACK_STABLE_MS;
 }
 
-const char* safetyStateToString(SafetyState s) {
-  switch (s) {
-    case NORMAL:  return "NORMAL";
-    case WARNING: return "WARNING";
-    case TRIPPED: return "TRIPPED";
-    default:      return "UNKNOWN";
+// ACK resets a trip only when it's safe. E-stop trips at once. CAL takes the current orientation as upright.
+static void buttonStep(uint32_t now) {
+  if (buttonPressed(ackButton) && safetyState == State::TRIPPED && ackReady) {
+    pushEvent(EvType::ACK, tripCause, NAN, NAN, "button", now - tripAtMs);
+    safetyState = State::NORMAL;
+    tripCause = Cause::NONE;
+    tripValue = tripLimit = NAN;
+    tiltOverLimit = false; vibOverWindows = 0; impactSamplesOver = 0; impactPeak = 0;
   }
+  if (buttonPressed(estopButton)) trip(Cause::MANUAL, NAN, NAN, now);
+
+  if (calibrateRequested.exchange(false) && sensorOk && filterReady) {
+    uprightRef = upVector;
+    tiltDeg = 0;
+    shareNewUpright(uprightRef);   // loop() saves it to flash
+    pushEvent(EvType::CALIBRATED);
+  }
+}
+
+// One LED at a time: red (flashing, or steady once ACK works), yellow (warning, or slow blink
+// without the broker), green. The buzzer sounds while tripped by a hazard, not after a reboot.
+static void outputStep(uint32_t now) {
+  const bool isTripped = safetyState == State::TRIPPED;
+  const bool fastBlink = (now / 250) % 2 == 0;
+  const bool slowBlink = (now / 500) % 2 == 0;
+  bool redOn = false, yellowOn = false, greenOn = false;
+  if (isTripped)                          redOn = ackReady || fastBlink;
+  else if (safetyState == State::WARNING) yellowOn = true;
+  else if (!brokerConnected)              yellowOn = slowBlink;
+  else                                    greenOn = true;
+  digitalWrite(LED_RED, redOn);
+  digitalWrite(LED_YELLOW, yellowOn);
+  digitalWrite(LED_GREEN, greenOn);
+
+  const uint16_t toneHz = (isTripped && tripCause != Cause::BOOT && fastBlink) ? ALARM_HZ : 0;
+  if (toneHz != currentBuzzerHz) { ledcWriteTone(BUZZER_CHANNEL, toneHz); currentBuzzerHz = toneHz; }
+}
+
+static void publishSnapshot() {
+  Snapshot snapshot;
+  snapshot.state          = safetyState;
+  snapshot.cause          = tripCause;
+  snapshot.tripValue      = tripValue;
+  snapshot.tripLimit      = tripLimit;
+  snapshot.ready          = ackReady;
+  snapshot.notReadyReason = ackReady ? "" : notReadyReason;
+  snapshot.sensorOk       = sensorOk;
+  snapshot.tiltDeg        = tiltDeg;
+  snapshot.vibRms         = vibRms;
+  snapshot.peakDynamicG   = peakDynamicG;
+  writeSnapshot(snapshot);
+  peakDynamicG = 0;
+}
+
+void safetyTask(void*) {
+  esp_task_wdt_add(nullptr);   // the hardware watchdog now watches this task
+  TickType_t lastWake = xTaskGetTickCount();
+  uint32_t lastCycleStartUs = micros();
+  for (;;) {
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(SAMPLE_PERIOD_MS));   // fixed 5 ms period
+    const uint32_t cycleStartUs = micros();
+    float dt = (cycleStartUs - lastCycleStartUs) * 1e-6f;
+    lastCycleStartUs = cycleStartUs;
+    if (dt <= 0 || dt > 0.05f) dt = SAMPLE_PERIOD_MS / 1000.0f;
+    const uint32_t now = millis();
+
+    const bool windowDone = sensorStep(dt, now);
+    detectStep(now, windowDone);
+    buttonStep(now);
+    outputStep(now);
+    publishSnapshot();
+    esp_task_wdt_reset();
+  }
+}
+
+void safetyBeginOutputs() {
+  for (uint8_t pin : {LED_RED, LED_YELLOW, LED_GREEN}) pinMode(pin, OUTPUT);
+  digitalWrite(LED_RED, HIGH);
+  ledcSetup(BUZZER_CHANNEL, 2000, 10);
+  ledcAttachPin(IoTPins::BUZZER, BUZZER_CHANNEL);
+  pinMode(BTN_ACK, INPUT_PULLUP);
+  pinMode(BTN_ESTOP, INPUT_PULLUP);
+}
+
+// Average 1 s of data while the device sits still: gyro bias and the starting "up".
+static void calibrateAtBoot() {
+  Vec3 accelSum{0, 0, 0}, gyroSum{0, 0, 0};
+  int goodSamples = 0;
+  for (int i = 0; i < VIB_WINDOW_SAMPLES; i++) {
+    uint8_t sample[MPU_SAMPLE_BYTES];
+    if (mpuReadSample(sample)) {
+      Vec3 accel, gyro;
+      decodeRaw(sample, accel, gyro);
+      accelSum = vadd(accelSum, accel);
+      gyroSum = vadd(gyroSum, gyro);
+      goodSamples++;
+    }
+    delay(SAMPLE_PERIOD_MS);
+  }
+  if (goodSamples == 0) return;
+  gyroBias = vscale(gyroSum, 1.0f / goodSamples);
+  upVector = vunit(vscale(accelSum, 1.0f / goodSamples));
+  filterReady = true;
+}
+
+void safetyBeginSensors() {
+  sensorOk = mpuConfigure();
+  if (sensorOk) {
+    oledMessage("Calibrating...", "Keep device still");
+    calibrateAtBoot();
+  } else {
+    Serial.println("ERR MPU-6050 not responding (check SDA/SCL wiring). Staying tripped.");
+    failedReads = SENSOR_MAX_FAILS;
+  }
+  if (!loadUpright(uprightRef) && filterReady) {   // first boot: the current orientation is upright
+    uprightRef = upVector;
+    saveUpright(uprightRef);
+  }
+  tripAtMs = normalSinceMs = millis();   // start tripped (cause BOOT) until the first ACK
 }
