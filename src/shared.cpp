@@ -1,83 +1,66 @@
-// =============================================================================
-//  Hand-over between the safety task and loop() (see shared.h). The Snapshot,
-//  limits and upright reference are copied under one spinlock, held only for
-//  the copy, so neither task ever sees a half-written value. Events go
-//  through a FreeRTOS queue that never blocks.
-// =============================================================================
+#include <Preferences.h>
 #include "shared.h"
 
-// Events the safety task can queue before loop() picks them up
-constexpr int EVENT_QUEUE_LEN = 24;
-
-static portMUX_TYPE shareMux = portMUX_INITIALIZER_UNLOCKED;   // guards the three variables below
-static Snapshot shared;                // safety task -> loop
-static Limits   sharedLimits;          // loop -> safety task
-static Vec3     sharedRef{0, 0, 1};    // safety task -> loop (to save after CAL)
-static std::atomic<bool> refDirty{false};
+static portMUX_TYPE shareLock = portMUX_INITIALIZER_UNLOCKED;
+static Snapshot sharedSnapshot;
+static Vec3     sharedUprightRef{0, 0, 1};
+static std::atomic<bool> newUprightPending{false};
 static QueueHandle_t eventQueue = nullptr;
+static Preferences preferences;
 
-std::atomic<bool>     reqCalibrate{false}, reqTripConsole{false}, ctrlLinkOk{false};
-std::atomic<uint32_t> safetyCycles{0};
+std::atomic<bool> calibrateRequested{false}, brokerConnected{false};
 
-void sharedBegin() { eventQueue = xQueueCreate(EVENT_QUEUE_LEN, sizeof(Event)); }
-
-// Safety task, every cycle
-void writeSnapshot(const Snapshot& s) {
-  portENTER_CRITICAL(&shareMux);
-  // Peaks keep their maximum until a heartbeat collects them with readSnapshot(true).
-  const float    peak    = shared.peakDynG   > s.peakDynG   ? shared.peakDynG   : s.peakDynG;
-  const uint32_t slowest = shared.maxCycleUs > s.maxCycleUs ? shared.maxCycleUs : s.maxCycleUs;
-  shared = s;
-  shared.peakDynG   = peak;
-  shared.maxCycleUs = slowest;
-  portEXIT_CRITICAL(&shareMux);
+void sharedBegin() {
+  eventQueue = xQueueCreate(16, sizeof(Event));
+  preferences.begin("safety", false);
 }
 
-// loop(): the latest snapshot
-Snapshot readSnapshot(bool resetPeaks) {
-  portENTER_CRITICAL(&shareMux);
-  Snapshot s = shared;
-  if (resetPeaks) { shared.peakDynG = 0; shared.maxCycleUs = 0; }
-  portEXIT_CRITICAL(&shareMux);
-  return s;
+// The impact peak keeps its maximum until a heartbeat collects it.
+void writeSnapshot(const Snapshot& snapshot) {
+  portENTER_CRITICAL(&shareLock);
+  const float highestPeak = max(sharedSnapshot.peakDynamicG, snapshot.peakDynamicG);
+  sharedSnapshot = snapshot;
+  sharedSnapshot.peakDynamicG = highestPeak;
+  portEXIT_CRITICAL(&shareLock);
 }
 
-void writeLimits(const Limits& L) {
-  portENTER_CRITICAL(&shareMux);
-  sharedLimits = L;
-  portEXIT_CRITICAL(&shareMux);
+Snapshot readSnapshot(bool resetPeak) {
+  portENTER_CRITICAL(&shareLock);
+  Snapshot snapshot = sharedSnapshot;
+  if (resetPeak) sharedSnapshot.peakDynamicG = 0;
+  portEXIT_CRITICAL(&shareLock);
+  return snapshot;
 }
 
-Limits readLimits() {
-  portENTER_CRITICAL(&shareMux);
-  Limits L = sharedLimits;
-  portEXIT_CRITICAL(&shareMux);
-  return L;
+void pushEvent(EvType type, Cause cause, float value, float limit, const char* detail, uint32_t ackMs) {
+  Event event{type, cause, value, limit, ackMs, ""};
+  strlcpy(event.detail, detail, sizeof event.detail);
+  xQueueSend(eventQueue, &event, 0);
 }
 
-void shareNewUpright(const Vec3& ref) {
-  portENTER_CRITICAL(&shareMux);
-  sharedRef = ref;
-  portEXIT_CRITICAL(&shareMux);
-  refDirty = true;
-}
+bool popEvent(Event& event) { return xQueueReceive(eventQueue, &event, 0) == pdTRUE; }
 
-bool takeNewUpright(Vec3& ref) {
-  if (!refDirty.exchange(false)) return false;
-  portENTER_CRITICAL(&shareMux);
-  ref = sharedRef;
-  portEXIT_CRITICAL(&shareMux);
+bool loadUpright(Vec3& reference) {
+  Vec3 saved;
+  if (preferences.getBytes("ref", &saved, sizeof saved) != sizeof saved) return false;
+  reference = saved;
   return true;
 }
 
-// Queue an event for loop() to print and send. Never waits: if the queue is
-// full the event is dropped (the trip itself has already happened).
-void pushEvent(EvType type, Cause cause, float value, float limit, const char* detail, uint32_t ackMs) {
-  Event e{};
-  e.type = type; e.cause = cause; e.value = value; e.limit = limit;
-  e.atMs = millis(); e.ackMs = ackMs;
-  strlcpy(e.detail, detail ? detail : "", sizeof e.detail);
-  if (eventQueue) xQueueSend(eventQueue, &e, 0);  // never block the safety task
+void saveUpright(const Vec3& reference) { preferences.putBytes("ref", &reference, sizeof reference); }
+
+void shareNewUpright(const Vec3& reference) {
+  portENTER_CRITICAL(&shareLock);
+  sharedUprightRef = reference;
+  portEXIT_CRITICAL(&shareLock);
+  newUprightPending = true;
 }
 
-bool popEvent(Event& e) { return eventQueue && xQueueReceive(eventQueue, &e, 0) == pdTRUE; }
+// loop(): flash writes take milliseconds, so the safety task never does them.
+void saveUprightIfNew() {
+  if (!newUprightPending.exchange(false)) return;
+  portENTER_CRITICAL(&shareLock);
+  const Vec3 reference = sharedUprightRef;
+  portEXIT_CRITICAL(&shareLock);
+  saveUpright(reference);
+}

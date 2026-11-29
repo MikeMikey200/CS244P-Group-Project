@@ -1,19 +1,4 @@
 #!/usr/bin/env bash
-# Dashboard for the safety interlock, on the Pi: InfluxDB 2 stores what hub.py
-# sends, and Grafana shows it at http://<pi>:3000 (dashboard "Safety Interlock").
-#
-# Run after setup.sh, as your normal user (it calls sudo itself):
-#     pi/setup_dashboard.sh
-#
-# What it does:
-#   * installs InfluxDB 2 and Grafana from their official apt repositories
-#   * creates org "safety" and bucket "safety" (data kept 30 days)
-#   * gives the hub a WRITE-only token and Grafana a READ-only token for that
-#     bucket; the all-access admin token stays in /etc/influxdb/safety-admin.env
-#   * turns on InfluxDB logging in the hub (/etc/safety-hub.env) and restarts it
-#   * installs the Grafana data source and the dashboard (pi/grafana/)
-# Safe to re-run: it reuses the existing InfluxDB setup and tokens, and
-# re-installs the dashboard (so edits to pi/grafana/safety-dashboard.json land).
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -38,10 +23,6 @@ echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stab
 echo "== Installing InfluxDB 2 and Grafana"
 sudo apt-get update -qq
 sudo apt-get install -y influxdb2 influxdb2-cli grafana jq
-# influxd runs as user influxdb and reads /etc/influxdb/config.toml, so the
-# folder must stay readable (an earlier version of this script locked it to
-# root, and InfluxDB then failed on the next start). The admin token file in
-# it is protected by its own 600 permissions.
 sudo install -d -m 755 /etc/influxdb
 sudo chmod 755 /etc/influxdb
 sudo systemctl enable --now influxdb

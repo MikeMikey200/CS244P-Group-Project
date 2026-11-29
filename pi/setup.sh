@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# One-time Raspberry Pi setup (Raspberry Pi OS Bookworm or Trixie). The Pi is only the
-# server: it relays and logs messages, and doesn't run the controller itself.
-#   * Mosquitto over TLS only, with its own private certificate authority (CA)
-#   * a password per login and per-topic permissions (no anonymous access)
-#   * pi/hub.py as the safety-hub systemd service (starts on boot, restarts on crash)
-#
-# Usage (as your normal user, from anywhere):   pi/setup.sh esp32-01 [esp32-02 ...]
-# Then, for each protected machine (a laptop or another computer, not this Pi):
-#                                               pi/add_controller.sh <name> <esp32-id>
-#
-# Safe to re-run. Every ESP32 you name gets a NEW password, so re-flash its
-# secrets.h. Controllers keep theirs. Certificates are made once; to replace
-# them, delete /etc/mosquitto/certs/server.crt and re-run (then paste the new
-# CA into every ESP32's secrets.h and re-run add_controller.sh for each controller).
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -22,7 +8,7 @@ ENV_FILE=/etc/safety-hub.env
 PASSWD=/etc/mosquitto/passwd
 CTRL_LIST=/etc/mosquitto/controllers   # names made by add_controller.sh
 CERTS=/etc/mosquitto/certs
-TLS_NAME=safety-broker   # must match TLS_SERVER_NAME in src/config.h
+TLS_NAME=safety-broker   # must match TLS_SERVER_NAME in include/config.h
 
 [ "$(id -u)" -ne 0 ] || { echo "Run as your normal user; the script calls sudo itself."; exit 1; }
 [ $# -ge 1 ] || { echo "usage: $0 <esp32-id> [<esp32-id> ...]   e.g. $0 esp32-01"; exit 1; }
@@ -68,14 +54,6 @@ sudo install -m 644 mosquitto/safety.conf /etc/mosquitto/conf.d/safety.conf
 sudo install -m 640 -o mosquitto -g mosquitto mosquitto/acl /etc/mosquitto/acl
 sudo touch "$PASSWD" "$CTRL_LIST"
 
-# An older version of this project ran one controller as a service, logged in
-# as "controller". The hub replaces it.
-if [ -f /etc/systemd/system/safety-controller.service ]; then
-  sudo systemctl disable --now safety-controller || true
-  sudo rm -f /etc/systemd/system/safety-controller.service /etc/safety-controller.env
-  sudo mosquitto_passwd -D "$PASSWD" controller 2>/dev/null || true
-fi
-
 # The hub's password lives only in $ENV_FILE (root-only, outside git).
 if sudo test -f "$ENV_FILE"; then
   HUB_PW="$(sudo sed -n 's/^MQTT_PASSWORD=//p' "$ENV_FILE")"
@@ -86,12 +64,6 @@ else
 # Settings for hub.py, read by systemd. Not in git.
 MQTT_USER=hub
 MQTT_PASSWORD=$HUB_PW
-DEVICES=$(IFS=,; echo "$*")
-# Uncomment to log to InfluxDB 2.x:
-# INFLUX_URL=http://localhost:8086
-# INFLUX_ORG=your-org
-# INFLUX_BUCKET=safety
-# INFLUX_TOKEN=your-token
 EOF
 fi
 sudo mosquitto_passwd -b "$PASSWD" hub "$HUB_PW"
@@ -127,10 +99,8 @@ $(cat "$CERTS/ca.crt")
 
 Done.
   Next, for each machine that runs the controller:   $PI_DIR/add_controller.sh <name> <esp32-id>
-  Hub settings / InfluxDB:  sudo nano $ENV_FILE   then: sudo systemctl restart safety-hub
+  Then, for the Grafana dashboard:  $PI_DIR/setup_dashboard.sh
   Live log:   journalctl -u safety-hub -f
-  Log files:  $PI_DIR/safety_data/  (hub.log, events.jsonl)
-  Trip limits for the ESP32s:  $PI_DIR/device_limits.json  (made on first start; edits are pushed within 2 s)
   Watch all MQTT traffic:
     mosquitto_sub -h localhost -p 8883 --cafile $CERTS/ca.crt -u hub -P '<MQTT_PASSWORD from $ENV_FILE>' -t 'iot/#' -t 'ctrl/#' -v
 EOF

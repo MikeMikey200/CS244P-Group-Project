@@ -1,19 +1,4 @@
 #!/usr/bin/env bash
-# Let one more machine run controller/safety_controller.py: a laptop or another
-# computer that the ESP32 protects (the Pi itself is only the server).
-# Run on the Pi, after setup.sh, as your normal user:
-#
-#     pi/add_controller.sh <name> <esp32-id>[,<esp32-id>...]
-#     e.g.  pi/add_controller.sh laptop esp32-01
-#
-# <name> is the machine's controller name (also its MQTT login). The ESP32 ids
-# are the devices whose trips shut it down.
-# Makes ~/controller-<name>/ with controller.env (settings and the machine's own
-# MQTT password) and ca.crt. Copy that folder to the machine, put
-# controller/safety_controller.py in it, and run the script there.
-# Re-running for the same name makes a new password (the old folder stops working).
-# Removing a machine:  sudo mosquitto_passwd -D /etc/mosquitto/passwd <name>
-#                      sudo systemctl reload mosquitto
 set -euo pipefail
 
 PASSWD=/etc/mosquitto/passwd
@@ -49,10 +34,6 @@ chmod 700 "$out"
 cp "$CA" "$out/ca.crt"
 ( umask 077
   cat > "$out/controller.env" <<EOF
-# Settings for safety_controller.py on '$name'. Holds its MQTT password:
-# don't commit or share this file.
-# MQTT_HOST is the Pi's IP. When it changes (another network, a phone hotspot),
-# update it here; the certificate is checked under MQTT_TLS_NAME, so any IP works.
 MQTT_HOST=$(hostname -I | awk '{print $1}')
 MQTT_TLS_NAME=$TLS_NAME
 MQTT_PORT=8883

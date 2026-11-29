@@ -1,32 +1,9 @@
-# Mosquitto ACL, installed to /etc/mosquitto/acl by setup.sh.
-# Passwords are in /etc/mosquitto/passwd (never in git). %u = the login's username.
-#
-# Three kinds of login, each with its own password:
-#   hub          pi/hub.py on the Pi: logs everything, pushes limits     (setup.sh)
-#   <DEVICE_ID>  an ESP32                                               (setup.sh)
-#   <name>       a machine running controller/safety_controller.py     (add_controller.sh)
-# The scripts refuse to give two logins the same name.
-
-# Only the hub may push trip limits. (It reads through the patterns below.)
-user hub
-topic write iot/+/config
-
-# "pattern" lines apply to every login. Each login may publish only under its
-# own name: an ESP32 under iot/<its id>/, a controller under ctrl/<its name>/.
-# So nobody can pose as another ESP32 or controller, only the hub can change
-# limits, and nothing anywhere can reset a trip (that needs the ACK button).
 pattern write iot/%u/heartbeat
 pattern write iot/%u/event
 pattern write iot/%u/status
-pattern read iot/%u/config
 pattern write ctrl/%u/heartbeat
 pattern write ctrl/%u/status
 
-# Everyone may read the ESP32s' data (controllers need it to know when to shut
-# down) and the controllers' check-ins (ESP32s use them to show who depends on
-# them). Mosquitto logs a warning that these patterns have no %u; that's
-# expected. ("topic" lines above the first "user" would only apply to
-# anonymous clients, so patterns are the way to grant something to everyone.)
 pattern read iot/+/heartbeat
 pattern read iot/+/event
 pattern read iot/+/status
